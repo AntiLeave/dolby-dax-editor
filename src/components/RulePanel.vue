@@ -381,6 +381,10 @@ function issueText(issue: ValidationIssue): string {
             {{ confirmClear ? "再次点击确认清空" : "清空全部" }}
           </button>
         </div>
+        <p class="rules-save-hint">
+          <Icon name="save" :size="11" />
+          规则、设备 ID 模板与系列生成开关会随文件一起保存，下次打开自动恢复
+        </p>
 
         <div v-if="activeRules.length === 0" class="rules-empty">
           <span class="empty-glyph">ƒ</span>
@@ -924,6 +928,23 @@ function issueText(issue: ValidationIssue): string {
   color: var(--danger);
   background: var(--danger-soft);
   font-weight: 600;
+}
+
+.rules-save-hint {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  margin: 0;
+  font-size: 9.5px;
+  line-height: 1.5;
+  color: var(--text-faint);
+}
+
+.rules-save-hint svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--accent);
+  opacity: 0.8;
 }
 
 .rules-empty {

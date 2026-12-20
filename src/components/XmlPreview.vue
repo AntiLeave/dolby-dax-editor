@@ -117,7 +117,7 @@ async function copyXml(): Promise<void> {
       <div class="code-card-head">
         <span class="code-dots"><i></i><i></i><i></i></span>
         <span class="code-title">dax-output.xml</span>
-        <span class="code-note">保存时将写入的完整文件内容（UTF-8）</span>
+        <span class="code-note">保存时将写入的完整文件内容（UTF-8）· 规则以注释形式嵌入</span>
       </div>
       <div class="code-scroll" tabindex="0">
         <div v-for="(line, index) in lines" :key="index" class="code-line">

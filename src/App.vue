@@ -21,6 +21,7 @@ import {
   evaluateFields,
   generateDaxDocument,
 } from "./core/dax";
+import { applyEditorMeta, countMetaRules, extractEditorMeta } from "./core/editorMeta";
 import { cloneDraft, cloneDrafts, stableDraftsSnapshot } from "./core/snapshot";
 import type { DocumentAnalysis, TuningDraft } from "./core/dax";
 import { parseXml, type XmlDocument } from "./core/xml";
@@ -168,8 +169,11 @@ function loadText(
       throw new Error("未找到可编辑的 <tuning> 调音节点");
     }
 
+    const savedMeta = extractEditorMeta(doc);
     const initial: Record<string, TuningDraft> = {};
-    for (const info of parsed.infos) initial[info.name] = createInitialDraft(info);
+    for (const info of parsed.infos) {
+      initial[info.name] = applyEditorMeta(createInitialDraft(info), info, savedMeta);
+    }
 
     originalDoc.value = doc;
     analysis.value = parsed;
@@ -196,8 +200,10 @@ function loadText(
       }
       const importNote =
         importedValueCount > 0 ? ` · 已导入 1–15 级 ${importedValueCount} 个字段值` : "";
+      const restoredRules = countMetaRules(savedMeta);
+      const ruleNote = restoredRules > 0 ? ` · 已恢复 ${restoredRules} 条规则` : "";
       showToast(
-        `已载入 ${name} · ${parsed.infos.length} 个基准调音 / 共 ${parsed.tuningCount} 个调音${importNote}`,
+        `已载入 ${name} · ${parsed.infos.length} 个基准调音 / 共 ${parsed.tuningCount} 个调音${importNote}${ruleNote}`,
         "success",
       );
     }
@@ -274,10 +280,19 @@ async function handleSave(saveAs = false): Promise<void> {
     initialDrafts.value = cloneDrafts(drafts.value);
     initialSnapshot.value = stableDraftsSnapshot(drafts.value);
 
+    let savedRuleCount = 0;
+    for (const draft of Object.values(drafts.value)) {
+      savedRuleCount += Object.keys(draft.ruleInputs).length;
+    }
+    const ruleNote = savedRuleCount > 0 ? `（已随文件保存 ${savedRuleCount} 条规则）` : "";
     if (result.warnings.length > 0) {
-      showToast(`已保存 ${saved.name}，另有 ${result.warnings.length} 条提示可在 XML 输出中查看`, "success", 4200);
+      showToast(
+        `已保存 ${saved.name}${ruleNote}，另有 ${result.warnings.length} 条提示可在 XML 输出中查看`,
+        "success",
+        4200,
+      );
     } else {
-      showToast(`已保存 ${saved.name}`, "success");
+      showToast(`已保存 ${saved.name}${ruleNote}`, "success");
     }
   } catch (error) {
     showToast(`保存失败：${errorText(error)}`, "error", 6500);

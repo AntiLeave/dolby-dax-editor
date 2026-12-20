@@ -46,6 +46,14 @@ import {
   logFrequencyPosition,
 } from "../src/core/chart.ts";
 import { cloneDraft, stableDraftsSnapshot } from "../src/core/snapshot.ts";
+import {
+  EDITOR_META_PREFIX,
+  applyEditorMeta,
+  countMetaRules,
+  decodeEditorMeta,
+  encodeEditorMeta,
+  extractEditorMeta,
+} from "../src/core/editorMeta.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const samplePath = resolve(here, "../src/assets/dax-default.xml");
@@ -951,6 +959,165 @@ test("batch scopes resolve predictable field sets", () => {
   const selected = [info.fields[0].key, info.fields[3].key];
   assert.equal(resolveBatchScope("selected", info.fields, selected).length, 2);
   assert.equal(resolveBatchScope("numeric", info.fields, []).length > 40, true);
+});
+
+test("rules, template and enabled flag are embedded in saved XML and restored on import", () => {
+  const { analysis, doc, drafts } = loadSample();
+  const info = analysis.infoMap.speaker_landscape;
+  const draft = drafts.speaker_landscape;
+  const gainLeft47 = info.fields.find(
+    (field) => field.tag === "band_optimizer" && field.attr === "gain_left" && field.identifier === "47 Hz",
+  )!;
+  const boost = info.fields.find((field) => field.tag === "bass-enhancer-boost")!;
+  // Expression with "--" verifies the Base64 comment encoding is comment-safe.
+  draft.ruleInputs[gainLeft47.key] = "-5";
+  draft.ruleInputs[boost.key] = "base - -2 * (level - 7)";
+  draft.deviceIdTemplate = "speaker_v{level}";
+  // Also persist a rule on a second base tuning.
+  const portrait = analysis.infoMap.speaker_portrait;
+  const pDraft = drafts.speaker_portrait;
+  pDraft.enabled = true;
+  pDraft.ruleInputs[portrait.fields[0].key] = "base";
+
+  const result = generateDaxDocument(doc, drafts, analysis.infoMap, analysis.eol);
+  assert.equal(result.errors.length, 0, JSON.stringify(result.errors));
+  assert.equal(result.xml.split(EDITOR_META_PREFIX).length - 1, 1);
+  assert.ok(result.xml.includes(`<!--${EDITOR_META_PREFIX}`));
+
+  const savedDoc = parseXml(result.xml);
+  const meta = extractEditorMeta(savedDoc);
+  assert.ok(meta);
+  assert.equal(countMetaRules(meta), 3);
+  assert.deepEqual(meta.tunings.speaker_landscape.ruleInputs[gainLeft47.key], "-5");
+  assert.deepEqual(meta.tunings.speaker_landscape.ruleInputs[boost.key], "base - -2 * (level - 7)");
+  assert.equal(meta.tunings.speaker_landscape.deviceIdTemplate, "speaker_v{level}");
+  assert.equal(meta.tunings.speaker_portrait.enabled, true);
+  assert.equal(meta.tunings.speaker_portrait.ruleInputs[portrait.fields[0].key], "base");
+  // Tunings without rules or custom settings are not stored in the comment.
+  assert.equal(meta.tunings.headphone, undefined);
+
+  // Simulate reopening the saved file: drafts restored with the same rules.
+  const reopened = analyzeDocument(savedDoc, result.xml);
+  const restored: Record<string, TuningDraft> = {};
+  for (const item of reopened.infos) {
+    restored[item.name] = applyEditorMeta(createInitialDraft(item), item, meta);
+  }
+  const restoredLandscape = restored.speaker_landscape;
+  assert.equal(restoredLandscape.ruleInputs[gainLeft47.key], "-5");
+  assert.equal(restoredLandscape.ruleInputs[boost.key], "base - -2 * (level - 7)");
+  assert.equal(restoredLandscape.deviceIdTemplate, "speaker_v{level}");
+  assert.equal(restored.speaker_portrait.ruleInputs[portrait.fields[0].key], "base");
+  assert.equal(restored.speaker_portrait.enabled, true);
+
+  // Evaluation with restored rules matches the generated values.
+  const before = evaluateFields(info.fields, draft.baseValues, draft.ruleInputs, draft.levelOverrides);
+  const after = evaluateFields(
+    reopened.infoMap.speaker_landscape.fields,
+    restoredLandscape.baseValues,
+    restoredLandscape.ruleInputs,
+    restoredLandscape.levelOverrides,
+  );
+  for (const level of LEVELS) {
+    assert.equal(after.levels[level].values[gainLeft47.key], before.levels[level].values[gainLeft47.key]);
+    assert.equal(after.levels[level].values[boost.key], before.levels[level].values[boost.key]);
+  }
+
+  // Saving the reopened document again keeps exactly one meta comment.
+  const again = generateDaxDocument(savedDoc, restored, reopened.infoMap, reopened.eol);
+  assert.equal(again.errors.length, 0, JSON.stringify(again.errors));
+  assert.equal(again.xml.split(EDITOR_META_PREFIX).length - 1, 1);
+  assert.equal(again.xml, result.xml);
+});
+
+test("meta comment is omitted when nothing custom is saved, and cleared when rules are removed", () => {
+  const { analysis, doc, drafts } = loadSample();
+  const info = analysis.infoMap.speaker_landscape;
+  const draft = drafts.speaker_landscape;
+  const boost = info.fields.find((field) => field.tag === "bass-enhancer-boost")!;
+
+  // Default draft: byte-identical to the original file, no meta comment.
+  const plain = generateDaxDocument(doc, drafts, analysis.infoMap, analysis.eol);
+  assert.equal(plain.errors.length, 0, JSON.stringify(plain.errors));
+  assert.ok(!plain.xml.includes(EDITOR_META_PREFIX));
+  assert.equal(plain.xml, sampleText);
+
+  // Add a rule -> comment appears.
+  draft.ruleInputs[boost.key] = "-10";
+  const withRule = generateDaxDocument(doc, drafts, analysis.infoMap, analysis.eol);
+  assert.ok(withRule.xml.includes(EDITOR_META_PREFIX));
+
+  // Remove the rule -> comment is removed again and output returns to the original.
+  delete draft.ruleInputs[boost.key];
+  const cleaned = generateDaxDocument(doc, drafts, analysis.infoMap, analysis.eol);
+  assert.ok(!cleaned.xml.includes(EDITOR_META_PREFIX));
+  assert.equal(cleaned.xml, sampleText);
+});
+
+test("disabled generation and custom template round-trip through editor meta", () => {
+  const { analysis, doc, drafts } = loadSample();
+  const info = analysis.infoMap.speaker_landscape;
+  const draft = drafts.speaker_landscape;
+  const gainLeft47 = info.fields.find(
+    (field) => field.tag === "band_optimizer" && field.attr === "gain_left" && field.identifier === "47 Hz",
+  )!;
+  draft.enabled = false;
+  draft.deviceIdTemplate = "speaker_v{level}";
+  draft.ruleInputs[gainLeft47.key] = "-5";
+
+  const result = generateDaxDocument(doc, drafts, analysis.infoMap, analysis.eol);
+  assert.equal(result.errors.length, 0, JSON.stringify(result.errors));
+  const savedDoc = parseXml(result.xml);
+  const meta = extractEditorMeta(savedDoc);
+  assert.ok(meta);
+  assert.equal(meta.tunings.speaker_landscape.enabled, false);
+  assert.equal(meta.tunings.speaker_landscape.deviceIdTemplate, "speaker_v{level}");
+  // Generation was disabled: existing variants stay untouched.
+  assert.ok(result.xml.includes(sampleText.slice(sampleText.indexOf('  <tuning name="speaker_landscape_15"'), sampleText.indexOf('  <tuning name="speaker_portrait"'))));
+
+  const reopened = analyzeDocument(savedDoc, result.xml);
+  const restored = applyEditorMeta(createInitialDraft(reopened.infoMap.speaker_landscape), reopened.infoMap.speaker_landscape, meta);
+  assert.equal(restored.enabled, false);
+  assert.equal(restored.deviceIdTemplate, "speaker_v{level}");
+  assert.equal(restored.ruleInputs[gainLeft47.key], "-5");
+});
+
+test("malformed or unknown editor meta is ignored safely", () => {
+  assert.equal(decodeEditorMeta("just a comment"), null);
+  assert.equal(decodeEditorMeta(`${EDITOR_META_PREFIX}%%%not-base64%%%`), null);
+  assert.equal(decodeEditorMeta(`${EDITOR_META_PREFIX}${btoa("not json")}`), null);
+
+  const wrongVersion = encodeEditorMeta({ version: 99 as 1, tunings: {} });
+  assert.equal(decodeEditorMeta(`${EDITOR_META_PREFIX}${wrongVersion}`), null);
+
+  const { analysis } = loadSample();
+  const info = analysis.infoMap.speaker_landscape;
+  const draft = createInitialDraft(info);
+  const baseSnapshot = stableDraftsSnapshot({ speaker_landscape: draft });
+
+  // Unknown field keys and unknown tuning names are ignored.
+  const encoded = encodeEditorMeta({
+    version: 1,
+    tunings: {
+      speaker_landscape: {
+        enabled: true,
+        deviceIdTemplate: "speaker_{level}",
+        ruleInputs: { "data[0]/does-not-exist[0]@value": "-5" },
+      },
+      unknown_tuning: {
+        enabled: false,
+        deviceIdTemplate: "x_{level}",
+        ruleInputs: {},
+      },
+    },
+  });
+  const meta = decodeEditorMeta(`${EDITOR_META_PREFIX}${encoded}`);
+  assert.ok(meta);
+  applyEditorMeta(draft, info, meta);
+  assert.equal(stableDraftsSnapshot({ speaker_landscape: draft }), baseSnapshot);
+
+  // null meta leaves the draft untouched.
+  const untouched = applyEditorMeta(createInitialDraft(info), info, null);
+  assert.equal(stableDraftsSnapshot({ speaker_landscape: untouched }), baseSnapshot);
 });
 
 test("draft clone and dirty snapshot include imported level overrides", () => {

@@ -25,6 +25,7 @@ import {
   tuningDisplayName,
 } from "./labels.ts";
 import { checkRangeViolation, getFieldUnitMeta, type FieldUnitMeta } from "./units.ts";
+import { buildEditorMeta, insertEditorMeta, stripEditorMeta } from "./editorMeta.ts";
 
 export const LEVEL_START = 1;
 export const LEVEL_END = 15;
@@ -1407,6 +1408,12 @@ export function generateDaxDocument(
   }
 
   stats.tuningCount = elementChildren(root, "tuning").length;
+
+  // Persist editor-only state (rules, device id template, series switch) as an
+  // XML comment so the next import can continue editing with the same rules.
+  const editorMeta = buildEditorMeta(drafts, infoMap);
+  if (editorMeta) insertEditorMeta(doc, editorMeta, eol);
+  else stripEditorMeta(doc);
 
   // The serialized output is returned even when validation failed so the XML
   // tab can show what happened, while saving remains blocked by `errors`.

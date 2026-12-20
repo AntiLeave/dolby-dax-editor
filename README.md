@@ -1,0 +1,148 @@
+# Dolby DAX Editor
+
+纯 Web 的 Dolby DAX 调音文件（`dax-default.xml` 等 `format_version 3.x` 文件）批量编辑器，使用 **Vue 3 + TypeScript + Vite** 构建，无可执行后端，构建产物可直接静态部署。
+
+核心工作流：打开 DAX 文件 → 编辑基准调音（如 `speaker_landscape`）的字段 → 为若干字段设置变换规律 → 自动生成 `speaker_landscape_1` 到 `speaker_landscape_15`，并实时预览、校验和导出完整 XML。
+
+## 功能特性
+
+- **浏览器内文件读写**
+  - Chrome / Edge 等 Chromium 浏览器（HTTPS 或 localhost）通过 File System Access API 打开、保存、另存为；首次保存选择位置后，后续可直接写回原文件。
+  - 其他浏览器自动降级为 `<input type="file">` 打开、Blob 下载保存，功能不受影响。
+  - 支持拖放 `.xml` / `.dax` 文件到窗口中；按 `Ctrl+O` 打开、`Ctrl+S` 保存、`Ctrl+Shift+S` 另存为。
+  - 有未保存修改时，关闭/刷新页面会触发浏览器离开确认。
+- **基准调音编辑**
+  - 自动发现文件中的基准调音（`speaker_landscape`、`speaker_portrait`、`headphone`、`unknown` 等）。
+  - 按频段表 / 参数分组编辑 `<tuning>` 下所有可编辑字段，支持数值、数组（逗号分隔）与布尔开关。
+- **两种变换规律**
+  - **数字 = 每级步进**：`值 = base + Δ × (level − 7)`，中心 L7 恒等于基准。
+  - **函数 = 每级直接求值**：可访问 `base`、`level`、`offset`、`center` 与辅助函数，直接计算 1–15 每一级的值（包括 L7）。
+- **批量应用规则**：勾选字段后批量应用，或按预设范围（全部字段、全部数值字段、全部开关、优化频段左/右增益、调节器低/高阈值、低音增益等）一键设置 / 清除。
+- **1–15 级系列生成**：中心为 **L7**（不是 L8）；`speaker_landscape_7` 默认与 `speaker_landscape` 数据完全一致。系列按原有顺序（示例文件为 `_15 … _1`）重写，设备 ID 由模板生成（示例默认 `speaker_{level}`）。
+- **实时级别预览**：侧栏级别网格切换 L1–L15，字段表实时显示当前级别结果；「级别总览」以矩阵对比 1–15 级全部生效字段。
+- **无损 XML 输出**：自研轻量 XML AST 解析 / 序列化，保留未编辑节点、属性引号、缩进、注释与换行；「XML 输出」页展示保存时将写入的完整内容并做格式校验。
+- **校验与保护**：非法数值、规则语法 / 运行错误、设备 ID 模板重复等问题会在字段与右侧面板即时提示并阻止保存；保存成功后以新文件内容作为内存基准。
+- **内置示例**：首页可一键载入 `dax-default.xml` 示例体验全部流程。
+
+## 变换规律语法
+
+DAX 中 1–15 级的中心为 **7**，因此偏移量为 `offset = level - 7`（L1 为 −6，L15 为 +8）。
+
+### 1. 数字：每级步进 Δ
+
+在规则输入框中填写一个数字，例如 `-5`：
+
+```text
+value(level) = base + (-5) × (level - 7)
+```
+
+- L7 永远等于基准值（未设规则或数字规则都是如此）。
+- 数组字段（逗号分隔）会对每个元素应用相同步进。
+- 布尔 / 文本字段不支持数字步进，请使用函数表达式。
+
+### 2. 函数：每级直接求值
+
+填写表达式或箭头函数，例如：
+
+```js
+base - (level - 7) * 5
+clamp(base - (level - 7) * 8, -240, 240)
+level < 7 ? base + (7 - level) * 10 : base - (level - 7) * 5
+(base, level, offset) => round(base * (1 + offset * 0.04), 0)
+level => level <= 5                       // 布尔开关，L1–L5 为 true，其余为 false
+```
+
+可用变量与辅助函数：
+
+| 名称 | 说明 |
+| --- | --- |
+| `base` | 字段的基准值：数字 / 布尔 / 数组（数组字段为 `number[]`） |
+| `level` | 当前级别，1–15 |
+| `offset` | `level - 7` |
+| `center` | 中心级别，恒为 `7` |
+| `clamp(x, a, b)` | 将数值限制在 `[a, b]` |
+| `round(x, d)` | 四舍五入到 `d` 位小数 |
+| `lerp(a, b, t)` | 在 `a`、`b` 之间按 `t` 线性插值 |
+
+注意事项：
+
+- **数组字段**：`base` 为数组，需返回等长数组，例如（仅首项变化）：
+  ```js
+  base.map((v, i) => i === 0 ? v - (level - 7) * 6 : v)
+  ```
+  返回单个数值时会广播到数组的所有元素。
+- **布尔字段**：返回 `true` / `false`（或字符串 `"true"` / `"false"`）。
+- **中心级 L7**：函数会直接作用于 L7。如果函数让 L7 与基准不同，界面与 XML 输出页会给出提示（`_7` 将不再等于基准）；如果严格要求 `speaker_landscape_7 == speaker_landscape`，请让函数在 `level === 7` 时返回 `base`，或改用数字步进。
+- **未设置规则的字段**：在生成的 1–15 级中沿用基准值。启用系列生成后，保存会用「基准 + 规则」完整重写该调音的 `_1 … _15`。
+- 数值结果最多保留 6 位小数；推荐使用 `round()` 明确取整。
+
+## 系列生成与设备 ID
+
+- 每个基准调音独立维护草稿、规则和生成设置。
+- 打开的文件中若已存在 `name_1 … name_15`，该调音默认启用「系列生成」；否则默认关闭，可在左侧「系列生成」中开启。
+- 设备 ID 模板占位符：
+  - `{level}`：当前级别，如 `7`
+  - `{base}`：基准调音名，如 `speaker_landscape`
+  - `{prefix}`：基准调音名第一个 `_` 之前的部分，如 `speaker`
+  - `{name}`：系列调音名，如 `speaker_landscape_7`
+- 示例文件会自动推断出 `speaker_{level}`；默认模板无法唯一区分各级或包含非法字符时会阻止保存。
+- 生成的每个系列调音保留基准的 `<data>` 结构，`<device_id>` 被替换为单个条目，端点端口沿用基准调音中与基准同名的 `device_id`（若不存在则使用最后一个 `device_id` 或按 `endpoint_type` 推断）。
+- 关闭「系列生成」时只更新基准调音，文件中已有的 `_1 … _15` 保持上一次保存的内容不变。
+
+## 文件保存方式
+
+| 浏览器能力 | 打开 | 保存 / 另存为 |
+| --- | --- | --- |
+| 支持 File System Access API（Chrome / Edge 等，HTTPS 或 localhost） | 系统文件选择器 | 首次选择保存位置并写入；之后保存直接写回同一文件 |
+| 不支持（如 Firefox、Safari 或非安全上下文） | `<input type="file">` 选择 | 触发浏览器下载 XML 文件 |
+
+- 通过拖放或示例载入的文件没有关联的文件句柄，首次保存时会弹出保存位置选择（或下载）。
+- 保存前若存在规则 / 基准值 / 设备 ID 模板错误，会阻止写入并提示具体字段。
+- 保存成功后，编辑器会把刚保存的内容作为新的内存基准，后续关闭系列生成时保留的也是上次保存的系列内容。
+
+## 开发与构建
+
+需要 Node.js（建议 20+，本项目在 Node 26 下开发）与 pnpm。
+
+```bash
+pnpm install
+pnpm dev        # 启动 Vite 开发服务器（默认 http://localhost:5173；加 ?sample=1 直接载入示例）
+pnpm test       # 运行核心 XML / 规则 / 生成逻辑单元测试（Node 内置测试运行器）
+pnpm build      # vue-tsc 类型检查 + 生产构建（输出到 dist/）
+pnpm preview    # 本地预览生产构建
+```
+
+部署时把 `dist/` 目录放到任意静态站点即可；若需要直接写回本地文件，请使用 HTTPS（或 localhost），因为 File System Access API 仅在安全上下文可用。
+
+## 项目结构
+
+```text
+src/
+  App.vue                  应用壳、文件流程、草稿状态与快捷键
+  main.ts                  应用入口
+  style.css                主题变量与公共控件样式
+  vite-env.d.ts            File System Access API 类型声明
+  core/
+    xml.ts                 保格式 XML 解析器 / 序列化器
+    dax.ts                 字段抽取、规则解析与求值、系列生成与校验
+    labels.ts              中文字段名与分组元数据
+    snapshot.ts            草稿快照（脏状态检测）
+  components/
+    Sidebar.vue            调音列表、级别网格、系列生成设置
+    FieldEditor.vue        频段表与字段规则编辑
+    RuleInput.vue          数字 / 函数智能规则输入框
+    RulePanel.vue          公式说明、批量规则、已设规则与语法示例
+    LevelPreview.vue       L1–L15 结果矩阵
+    XmlPreview.vue         完整 XML 输出预览与复制 / 保存
+    ConfirmDialog.vue      应用内确认弹窗
+    CheckBox.vue / Icon.vue / ToastHost.vue
+  services/file.ts         浏览器文件访问（File System Access API + 降级）
+  assets/dax-default.xml   内置示例（来自 Mi17Audio 的 dax-default.xml）
+tests/core.test.ts         核心逻辑测试（解析往返、步进 / 函数 / 数组 / 布尔、生成、错误校验等）
+```
+
+## 已知边界
+
+- 编辑对象是 `<device_data>` 下的 `<tuning>` 节点；`<preset>`、`<profile>`、`<authorized_technologies>` 等其余节点在输出中逐字保留。
+- 函数通过 `new Function` 在浏览器本地求值；如果静态站点配置了严格 CSP，需要允许 `'unsafe-eval'`（或自行替换表达式求值实现）。
+- 设备 ID 与调音命名遵循 `name_1 … name_15` 约定；数值步进公式固定以 L7 为中心。

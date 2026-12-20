@@ -23,6 +23,7 @@ import {
   tagLabel,
   tuningDisplayName,
 } from "./labels.ts";
+import { checkRangeViolation, getFieldUnitMeta, type FieldUnitMeta } from "./units.ts";
 
 export const LEVEL_START = 1;
 export const LEVEL_END = 15;
@@ -54,6 +55,7 @@ export interface FieldDef {
   editableAttrCount: number;
   kind: FieldKind;
   original: string;
+  unitMeta?: FieldUnitMeta;
 }
 
 export interface BandRow {
@@ -259,6 +261,12 @@ function collectFields(tuning: XmlElement): FieldDef[] {
           label = `${tagText} · ${attrText}`;
         }
 
+        const kind = analyzeValue(attr.value);
+        const unitMeta: FieldUnitMeta | undefined =
+          kind === "number" || kind === "vector"
+            ? (getFieldUnitMeta(child.name, attr.name) ?? { base: { unit: "原始值" } })
+            : undefined;
+
         fields.push({
           key: makeFieldKey(path, attr.name),
           path,
@@ -272,8 +280,9 @@ function collectFields(tuning: XmlElement): FieldDef[] {
           identifier,
           occurrence,
           editableAttrCount: editableAttrs.length,
-          kind: analyzeValue(attr.value),
+          kind,
           original: attr.value,
+          unitMeta,
         });
       }
     }
@@ -662,10 +671,12 @@ export interface FieldEvaluation {
   rawBase: string;
   baseValue: string;
   baseError?: string;
+  baseWarning?: string;
   parsedRule: ParsedRule;
   ruleError?: string;
   values: Record<number, string>;
   errors: Record<number, string>;
+  warnings: Record<number, string>;
   changedAtCenter: boolean;
 }
 
@@ -702,6 +713,9 @@ export function evaluateFields(
     const baseValue = baseError
       ? rawBase.trim() || field.original
       : normalizeBaseValue(field, rawBase);
+    const baseWarning = baseError
+      ? undefined
+      : checkRangeViolation(field, baseValue) ?? undefined;
     const parsedRule = parseRuleInput(ruleInputs[field.key]);
 
     if (baseError) baseErrors[field.key] = baseError;
@@ -709,6 +723,7 @@ export function evaluateFields(
 
     const values: Record<number, string> = {};
     const errors: Record<number, string> = {};
+    const warnings: Record<number, string> = {};
     let ruleError: string | undefined;
 
     for (const level of LEVELS) {
@@ -719,6 +734,8 @@ export function evaluateFields(
       }
       try {
         values[level] = evaluateFieldAtLevel(field, parsedRule, baseValue, level);
+        const warning = checkRangeViolation(field, values[level]);
+        if (warning) warnings[level] = warning;
       } catch (error) {
         values[level] = baseValue;
         errors[level] = errorMessage(error);
@@ -741,10 +758,12 @@ export function evaluateFields(
       rawBase,
       baseValue,
       baseError,
+      baseWarning,
       parsedRule,
       ruleError,
       values,
       errors,
+      warnings,
       changedAtCenter,
     };
 
@@ -891,8 +910,51 @@ export interface ValidationIssue {
   tuning: string;
   fieldKey?: string;
   fieldLabel?: string;
-  kind: "base" | "rule" | "template" | "document";
+  kind: "base" | "rule" | "template" | "document" | "range";
   message: string;
+}
+
+/** Non-blocking warnings for base values / rule results outside documented limits. */
+function buildRangeWarnings(
+  info: TuningInfo,
+  draft: TuningDraft,
+  evaluation: EvaluationResult,
+): ValidationIssue[] {
+  const out: ValidationIssue[] = [];
+  for (const field of info.fields) {
+    const fieldEval = evaluation.byField[field.key];
+    if (!fieldEval || fieldEval.baseError) continue;
+
+    if (fieldEval.baseWarning) {
+      out.push({
+        tuning: info.name,
+        fieldKey: field.key,
+        fieldLabel: field.label,
+        kind: "range",
+        message: `基准值${fieldEval.baseWarning}`,
+      });
+    }
+
+    if (draft.enabled && fieldEval.parsedRule.kind !== "none" && !fieldEval.ruleError) {
+      const offending = LEVELS.filter(
+        (level) => Boolean(fieldEval.warnings[level]) && fieldEval.values[level] !== fieldEval.baseValue,
+      );
+      if (offending.length > 0) {
+        const levelText =
+          offending.length === 1
+            ? `L${offending[0]}`
+            : `L${offending[0]} 等 ${offending.length} 级`;
+        out.push({
+          tuning: info.name,
+          fieldKey: field.key,
+          fieldLabel: field.label,
+          kind: "range",
+          message: `规则结果在 ${levelText} ${fieldEval.warnings[offending[0]]}`,
+        });
+      }
+    }
+  }
+  return out;
 }
 
 /**
@@ -962,6 +1024,7 @@ export function collectDraftIssues(
       message: "已设置变换规则，但系列生成未启用：保存时规则不会写入 1–15 级",
     });
   }
+  warnings.push(...buildRangeWarnings(info, draft, evaluation));
   return { errors, warnings };
 }
 
@@ -1151,6 +1214,7 @@ export function generateDaxDocument(
         message: "已设置变换规则，但系列生成未启用：保存时规则不会写入 1–15 级",
       });
     }
+    warnings.push(...buildRangeWarnings(info, draft, evaluation));
 
     const baseElement = elementChildren(root, "tuning").find(
       (element) => getAttr(element, "name") === info.name,

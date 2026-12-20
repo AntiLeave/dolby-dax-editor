@@ -8,9 +8,16 @@ import type {
   TuningDraft,
   TuningInfo,
 } from "../core/dax";
-import { LEVEL_CENTER } from "../core/dax";
+import { LEVELS, LEVEL_CENTER } from "../core/dax";
 import { attrLabel } from "../core/labels";
-import { arrayLength, fieldDomId, shortValue } from "../utils/dom";
+import {
+  fieldValueConversion,
+  getFieldDisplayMeta,
+  getVectorDetails,
+  type FieldDisplayMeta,
+  type VectorDetail,
+} from "../core/units";
+import { fieldDomId, shortValue } from "../utils/dom";
 import CheckBox from "./CheckBox.vue";
 import Icon from "./Icon.vue";
 import RuleInput from "./RuleInput.vue";
@@ -91,6 +98,29 @@ const visibleFieldCount = computed(() =>
 
 const selectedSet = computed(() => new Set(props.selectedKeys));
 
+const displayMetaMap = computed<Record<string, FieldDisplayMeta | null>>(() => {
+  const map: Record<string, FieldDisplayMeta | null> = {};
+  for (const group of props.info.groups) {
+    for (const field of group.fields) map[field.key] = getFieldDisplayMeta(field);
+  }
+  return map;
+});
+
+const vectorDetailsMap = computed<Record<string, VectorDetail | null>>(() => {
+  const map: Record<string, VectorDetail | null> = {};
+  for (const group of props.info.groups) {
+    for (const field of group.fields) {
+      if (field.kind === "vector") map[field.key] = getVectorDetails(field);
+    }
+  }
+  return map;
+});
+
+function columnMeta(group: GroupDef, attr: string): FieldDisplayMeta | null {
+  const field = group.fields.find((item) => item.attr === attr);
+  return field ? displayMetaMap.value[field.key] ?? null : null;
+}
+
 function allSelected(keys: string[]): boolean {
   return keys.length > 0 && keys.every((key) => selectedSet.value.has(key));
 }
@@ -166,6 +196,65 @@ function ruleError(field: FieldDef): string | undefined {
   return fieldEval(field)?.ruleError;
 }
 
+function baseWarning(field: FieldDef): string | undefined {
+  const fe = fieldEval(field);
+  if (!fe || fe.baseError) return undefined;
+  return fe.baseWarning;
+}
+
+function resultWarning(field: FieldDef): string | undefined {
+  const fe = fieldEval(field);
+  if (!fe || fe.errors[props.previewLevel]) return undefined;
+  return fe.warnings[props.previewLevel];
+}
+
+function baseConversion(field: FieldDef): string | null {
+  const fe = fieldEval(field);
+  if (!fe || fe.baseError) return null;
+  return fieldValueConversion(field, fe.baseValue);
+}
+
+function resultConversion(field: FieldDef): string | null {
+  const fe = fieldEval(field);
+  if (!fe || fe.errors[props.previewLevel]) return null;
+  return fieldValueConversion(field, fe.values[props.previewLevel]);
+}
+
+function ruleRangeWarning(field: FieldDef): { level: number; message: string } | null {
+  const fe = fieldEval(field);
+  if (!fe || fe.parsedRule.kind === "none" || fe.ruleError) return null;
+  for (const level of LEVELS) {
+    if (fe.warnings[level] && fe.values[level] !== fe.baseValue) {
+      return { level, message: fe.warnings[level] };
+    }
+  }
+  return null;
+}
+
+function resultTitle(field: FieldDef): string {
+  const error = resultError(field);
+  if (error) return error;
+  const warning = resultWarning(field);
+  if (warning) return warning;
+  const raw = resultValue(field);
+  const conversion = resultConversion(field);
+  return conversion ? `${raw}（${conversion}）` : raw;
+}
+
+function ruleWarningShort(field: FieldDef): string {
+  const warning = ruleRangeWarning(field);
+  return warning ? `L${warning.level} 超限` : "";
+}
+
+function ruleWarningTitle(field: FieldDef): string {
+  return ruleRangeWarning(field)?.message ?? "";
+}
+
+function ruleWarningText(field: FieldDef): string {
+  const warning = ruleRangeWarning(field);
+  return warning ? `L${warning.level} ${warning.message}` : "";
+}
+
 function rowHasError(row: BandRow): boolean {
   return Object.values(row.fields).some((field) => {
     const fe = fieldEval(field);
@@ -238,6 +327,7 @@ watch(
         函数 = 每级直接求值 <code>f(base, level, offset)</code>
       </span>
       <span class="legend-item subtle">未设规则的字段在所有级别沿用基准值</span>
+      <span class="legend-item subtle">单位与限幅来自逆向文档 · 超限提示不阻止保存</span>
     </div>
 
     <div v-if="filteredGroups.length === 0" class="empty-filter">
@@ -318,6 +408,13 @@ watch(
               >
                 <span class="attr-token">{{ attr }}</span>
                 <span class="attr-cn">{{ attrLabel(attr) }}</span>
+                <span
+                  v-if="columnMeta(item.group, attr)"
+                  class="attr-unit"
+                  :title="columnMeta(item.group, attr)?.hint ?? columnMeta(item.group, attr)?.range"
+                >
+                  {{ columnMeta(item.group, attr)?.badge }} · {{ columnMeta(item.group, attr)?.range }}
+                </span>
               </th>
             </tr>
             <tr class="band-head-sub">
@@ -382,6 +479,16 @@ watch(
                     <div v-if="baseError(row.fields[attr])" class="cell-error" :title="baseError(row.fields[attr])">
                       {{ baseError(row.fields[attr]) }}
                     </div>
+                    <div v-if="baseConversion(row.fields[attr])" class="unit-conv">
+                      {{ baseConversion(row.fields[attr]) }}
+                    </div>
+                    <div
+                      v-if="baseWarning(row.fields[attr])"
+                      class="cell-warning compact"
+                      :title="baseWarning(row.fields[attr])"
+                    >
+                      ! {{ baseWarning(row.fields[attr]) }}
+                    </div>
                   </td>
                   <td
                     :id="fieldDomId(row.fields[attr].key)"
@@ -398,6 +505,13 @@ watch(
                     <div v-if="ruleError(row.fields[attr])" class="cell-error" :title="ruleError(row.fields[attr])">
                       {{ ruleError(row.fields[attr]) }}
                     </div>
+                    <div
+                      v-else-if="ruleRangeWarning(row.fields[attr])"
+                      class="cell-warning compact"
+                      :title="ruleWarningTitle(row.fields[attr])"
+                    >
+                      {{ ruleWarningShort(row.fields[attr]) }}
+                    </div>
                   </td>
                   <td
                     v-if="attr !== 'isolated_band'"
@@ -405,11 +519,24 @@ watch(
                     :class="{
                       changed: isChanged(row.fields[attr]),
                       error: Boolean(resultError(row.fields[attr])),
+                      warning: Boolean(resultWarning(row.fields[attr])),
                     }"
-                    :title="resultError(row.fields[attr]) ?? resultValue(row.fields[attr])"
+                    :title="resultTitle(row.fields[attr])"
                   >
-                    <span v-if="resultError(row.fields[attr])">错误</span>
-                    <span v-else>{{ shortValue(resultValue(row.fields[attr]), 16) }}</span>
+                    <div class="result-line">
+                      <span
+                        v-if="resultWarning(row.fields[attr]) && !resultError(row.fields[attr])"
+                        class="warn-mark"
+                      >!</span>
+                      <span v-if="resultError(row.fields[attr])">错误</span>
+                      <span v-else>{{ shortValue(resultValue(row.fields[attr]), 16) }}</span>
+                    </div>
+                    <div
+                      v-if="!resultError(row.fields[attr]) && resultConversion(row.fields[attr])"
+                      class="unit-conv"
+                    >
+                      {{ resultConversion(row.fields[attr]) }}
+                    </div>
                   </td>
                 </template>
                 <template v-else>
@@ -454,12 +581,26 @@ watch(
           <div class="field-name">
             <div class="name-line">
               <span class="field-label">{{ field.label }}</span>
-              <span v-if="field.kind === 'vector'" class="kind-badge">
-                数组 {{ arrayLength(field.original) }} 项
-              </span>
+              <span v-if="field.kind === 'vector'" class="kind-badge">数组</span>
               <span v-else-if="field.kind === 'bool'" class="kind-badge bool">开关</span>
             </div>
             <code class="name-sub">{{ fieldSub(field) }}</code>
+            <div v-if="displayMetaMap[field.key]" class="field-meta-line">
+              <span class="unit-badge">{{ displayMetaMap[field.key]?.badge }}</span>
+              <span
+                class="unit-range"
+                :title="displayMetaMap[field.key]?.hint ?? displayMetaMap[field.key]?.range"
+              >
+                {{ displayMetaMap[field.key]?.range }}
+              </span>
+              <span
+                v-if="displayMetaMap[field.key]?.hint"
+                class="hint-dot"
+                :title="displayMetaMap[field.key]?.hint"
+              >
+                <Icon name="info" :size="11" />
+              </span>
+            </div>
           </div>
 
           <div class="field-base">
@@ -489,6 +630,11 @@ watch(
             <div v-if="baseError(field)" class="cell-error" :title="baseError(field)">
               {{ baseError(field) }}
             </div>
+            <div v-if="baseConversion(field)" class="unit-conv">= {{ baseConversion(field) }}</div>
+            <div v-if="baseWarning(field)" class="cell-warning" :title="baseWarning(field)">
+              <Icon name="alert" :size="10" />
+              <span>{{ baseWarning(field) }}</span>
+            </div>
           </div>
 
           <div class="field-rule">
@@ -502,6 +648,10 @@ watch(
             <div v-if="ruleError(field)" class="cell-error" :title="ruleError(field)">
               {{ ruleError(field) }}
             </div>
+            <div v-else-if="ruleRangeWarning(field)" class="cell-warning" :title="ruleWarningTitle(field)">
+              <Icon name="alert" :size="10" />
+              <span>{{ ruleWarningText(field) }}</span>
+            </div>
           </div>
 
           <div
@@ -509,12 +659,59 @@ watch(
             :class="{
               changed: isChanged(field),
               error: Boolean(resultError(field)),
+              warning: Boolean(resultWarning(field)),
             }"
-            :title="resultError(field) ?? resultValue(field)"
+            :title="resultTitle(field)"
           >
-            <span v-if="resultError(field)">错误</span>
-            <span v-else>{{ shortValue(resultValue(field), 22) }}</span>
+            <div class="result-line">
+              <span v-if="resultWarning(field) && !resultError(field)" class="warn-mark">!</span>
+              <span v-if="resultError(field)">错误</span>
+              <span v-else>{{ shortValue(resultValue(field), 16) }}</span>
+            </div>
+            <div
+              v-if="!resultError(field) && resultConversion(field)"
+              class="unit-conv"
+            >
+              = {{ resultConversion(field) }}
+            </div>
           </div>
+
+          <details v-if="vectorDetailsMap[field.key]" class="vector-details">
+            <summary class="vd-summary">
+              <span class="vd-summary-title">
+                <Icon name="layers" :size="12" />
+                分量单位与限幅
+              </span>
+              <span class="vd-summary-layout">{{ vectorDetailsMap[field.key]?.layoutLabel }}</span>
+              <span class="vd-chevron"><Icon name="chevron-down" :size="13" /></span>
+            </summary>
+            <div class="vd-body">
+              <table class="vd-table">
+                <thead>
+                  <tr>
+                    <th>分量</th>
+                    <th>单位</th>
+                    <th>范围</th>
+                    <th>说明</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="detail in vectorDetailsMap[field.key]?.items ?? []" :key="detail.key">
+                    <td class="vd-label">{{ detail.label }}</td>
+                    <td class="vd-unit"><span class="unit-badge">{{ detail.badge }}</span></td>
+                    <td class="vd-range">{{ detail.range }}</td>
+                    <td class="vd-hint">{{ detail.hint ?? "—" }}</td>
+                  </tr>
+                </tbody>
+              </table>
+              <p v-if="vectorDetailsMap[field.key]?.note" class="vd-note">
+                {{ vectorDetailsMap[field.key]?.note }}
+              </p>
+              <p v-if="vectorDetailsMap[field.key]?.hint" class="vd-note">
+                {{ vectorDetailsMap[field.key]?.hint }}
+              </p>
+            </div>
+          </details>
         </div>
       </div>
     </section>
@@ -957,6 +1154,17 @@ watch(
   color: var(--text-muted);
 }
 
+.attr-unit {
+  display: block;
+  margin-top: 2px;
+  font-family: var(--font-sans);
+  font-size: 9.5px;
+  font-weight: 500;
+  line-height: 1.35;
+  color: var(--text-faint);
+  white-space: normal;
+}
+
 /* Column widths for band tables */
 .group-optimizer-bands .col-base {
   width: 70px;
@@ -1058,6 +1266,16 @@ watch(
   font-family: var(--font-mono);
   font-size: 11px;
   color: var(--text-secondary);
+  white-space: normal;
+}
+
+.cell-result .result-line,
+.field-result .result-line {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 3px;
+  min-width: 0;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1065,6 +1283,11 @@ watch(
 
 .cell-result.changed {
   color: var(--success);
+}
+
+.cell-result.warning,
+.field-result.warning {
+  color: var(--delta);
 }
 
 .cell-result.error {
@@ -1081,6 +1304,70 @@ watch(
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.cell-warning {
+  margin-top: 3px;
+  display: flex;
+  align-items: flex-start;
+  gap: 3px;
+  font-size: 10px;
+  line-height: 1.35;
+  color: var(--delta);
+}
+
+.cell-warning svg {
+  flex: none;
+  margin-top: 1px;
+}
+
+.cell-warning span {
+  min-width: 0;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.cell-warning.compact {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cell-warning.compact svg {
+  display: none;
+}
+
+.unit-conv {
+  margin-top: 2px;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  line-height: 1.3;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cell-base .unit-conv {
+  text-align: left;
+}
+
+.cell-result .unit-conv,
+.field-result .unit-conv {
+  color: var(--text-faint);
+}
+
+.cell-result.changed .unit-conv {
+  color: rgba(110, 231, 168, 0.72);
+}
+
+.cell-result.warning .unit-conv,
+.field-result.warning .unit-conv {
+  color: rgba(245, 184, 92, 0.85);
 }
 
 /* Regular field table */
@@ -1175,6 +1462,49 @@ watch(
   overflow-wrap: anywhere;
 }
 
+.field-meta-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 5px;
+  margin-top: 3px;
+  min-width: 0;
+}
+
+.unit-badge {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(90, 209, 230, 0.08);
+  border: 1px solid rgba(90, 209, 230, 0.16);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.unit-range {
+  min-width: 0;
+  font-size: 9.5px;
+  line-height: 1.45;
+  color: var(--text-faint);
+  overflow-wrap: anywhere;
+}
+
+.hint-dot {
+  flex: none;
+  display: inline-flex;
+  color: var(--text-faint);
+  cursor: help;
+}
+
+.hint-dot:hover {
+  color: var(--accent);
+}
+
 .kind-badge {
   flex: none;
   font-size: 9.5px;
@@ -1249,9 +1579,6 @@ watch(
   font-family: var(--font-mono);
   font-size: 11.5px;
   color: var(--text-muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .field-result.changed {
@@ -1263,6 +1590,139 @@ watch(
   color: var(--danger);
   font-family: var(--font-sans);
   font-size: 11px;
+}
+
+.warn-mark {
+  flex: none;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--delta-soft);
+  color: var(--delta);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+/* Structured vector component details */
+.vector-details {
+  grid-column: 1 / -1;
+  min-width: 0;
+  margin-top: 2px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.018);
+}
+
+.vd-summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 9px;
+  cursor: pointer;
+  user-select: none;
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.vd-summary::-webkit-details-marker {
+  display: none;
+}
+
+.vd-summary:hover {
+  color: var(--text-secondary);
+}
+
+.vd-summary-title {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--accent);
+  font-weight: 550;
+}
+
+.vd-summary-layout {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-faint);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+}
+
+.vd-chevron {
+  flex: none;
+  display: inline-flex;
+  color: var(--text-faint);
+  transition: transform 0.16s ease;
+}
+
+.vector-details[open] .vd-chevron {
+  transform: rotate(180deg);
+}
+
+.vd-body {
+  padding: 2px 9px 9px;
+  border-top: 1px solid var(--border);
+  overflow-x: auto;
+}
+
+.vd-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+
+.vd-table th {
+  text-align: left;
+  font-weight: 500;
+  font-size: 9.5px;
+  color: var(--text-faint);
+  padding: 6px 8px 4px 0;
+  white-space: nowrap;
+}
+
+.vd-table td {
+  padding: 5px 8px 5px 0;
+  vertical-align: top;
+  border-top: 1px solid rgba(255, 255, 255, 0.04);
+  color: var(--text-muted);
+}
+
+.vd-label {
+  white-space: nowrap;
+  color: var(--text-secondary) !important;
+  font-weight: 550;
+}
+
+.vd-unit {
+  white-space: nowrap;
+}
+
+.vd-range {
+  min-width: 150px;
+  color: var(--text-secondary) !important;
+}
+
+.vd-hint {
+  min-width: 180px;
+  color: var(--text-faint) !important;
+}
+
+.vd-note {
+  margin: 6px 0 0;
+  font-size: 10px;
+  line-height: 1.55;
+  color: var(--text-faint);
 }
 
 /* Bool toggle */

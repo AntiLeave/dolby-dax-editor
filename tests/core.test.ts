@@ -28,6 +28,13 @@ import {
   type DocumentAnalysis,
   type TuningDraft,
 } from "../src/core/dax.ts";
+import {
+  checkRangeViolation,
+  fieldValueConversion,
+  formatConvertedValue,
+  getFieldDisplayMeta,
+  getVectorDetails,
+} from "../src/core/units.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const samplePath = resolve(here, "../src/assets/dax-default.xml");
@@ -97,6 +104,228 @@ test("rule input distinguishes numbers, functions and syntax errors", () => {
   assert.equal(parseRuleInput("level => base + (level - 7) * 2").kind, "function");
   assert.equal(parseRuleInput("base - ").kind, "invalid");
   assert.equal(parseRuleInput("5").delta, 5);
+});
+
+test("unit and range metadata follows the reverse-engineering handbook", () => {
+  const { analysis } = loadSample();
+  const info = analysis.infoMap.speaker_landscape;
+  const byTag = (tag: string) => info.fields.find((field) => field.tag === tag)!;
+
+  // 1/16 dB gains on optimizer bands.
+  const gain = info.fields.find(
+    (field) => field.tag === "band_optimizer" && field.attr === "gain_left",
+  )!;
+  let meta = getFieldDisplayMeta(gain)!;
+  assert.equal(meta.badge, "1/16 dB");
+  assert.equal(meta.range, "限幅 -480 ~ 480（-30 ~ +30 dB）");
+  assert.equal(fieldValueConversion(gain, "50"), "+3.13 dB");
+  assert.equal(formatConvertedValue(gain.unitMeta!.base, -64), "-4.00 dB");
+
+  // Scalar dB advice.
+  const boost = byTag("bass-enhancer-boost");
+  meta = getFieldDisplayMeta(boost)!;
+  assert.equal(meta.badge, "1/16 dB");
+  assert.equal(meta.range, "建议 ≤ 96（≤ +6 dB）");
+  assert.match(meta.hint ?? "", /外放建议/);
+
+  // Physical units and recommendations.
+  assert.equal(getFieldDisplayMeta(byTag("bass-enhancer-cutoff-frequency"))!.range, "建议 80 ~ 120 Hz");
+  assert.equal(getFieldDisplayMeta(byTag("bass-enhancer-width"))!.range, "建议 8 ~ 32");
+  assert.equal(
+    getFieldDisplayMeta(byTag("virtualizer-front-speaker-angle"))!.range,
+    "建议 10 ~ 30°",
+  );
+  assert.equal(getFieldDisplayMeta(byTag("virtualizer-front-speaker-angle"))!.badge, "°");
+  assert.equal(getFieldDisplayMeta(byTag("volume-modeler-calibration"))!.badge, "1/16 dB");
+  assert.equal(getFieldDisplayMeta(byTag("volume-modeler-calibration"))!.range, "范围未限定");
+
+  // Threshold values are dB but have no documented hard/recommended range.
+  const threshold = info.fields.find(
+    (field) => field.tag === "band_regulator" && field.attr === "threshold_low",
+  )!;
+  meta = getFieldDisplayMeta(threshold)!;
+  assert.equal(meta.badge, "1/16 dB");
+  assert.equal(meta.range, "范围未限定");
+  assert.match(meta.hint ?? "", /下阈值/);
+
+  // Harmonic sub-gains: hard limit [-480, 96].
+  const harmonic2 = info.fields.find(
+    (field) => field.tag === "virtual-bass-subgains" && field.attr === "harmonic_2",
+  )!;
+  meta = getFieldDisplayMeta(harmonic2)!;
+  assert.equal(meta.badge, "1/16 dB");
+  assert.equal(meta.range, "限幅 -480 ~ 96（-30 ~ +6 dB）");
+
+  // Uniform dB vector.
+  const harm = byTag("virtual-bass-harmgains");
+  meta = getFieldDisplayMeta(harm)!;
+  assert.equal(meta.badge, "1/16 dB · 9 项");
+  assert.equal(meta.range, "每项限幅 -2080 ~ 480（-130 ~ +30 dB）");
+  assert.equal(checkRangeViolation(harm, harm.original), null);
+  assert.equal(
+    checkRangeViolation(harm, "32,500,64,32,0,0,0,0,0"),
+    "第 2 项超出限幅 -2080 ~ 480（-130 ~ +30 dB），当前 500（+31.25 dB）",
+  );
+
+  // Hz fields on source frequencies.
+  const srcHigh = info.fields.find(
+    (field) => field.tag === "virtual-bass-src-freqs" && field.attr === "frequency_high",
+  )!;
+  assert.equal(getFieldDisplayMeta(srcHigh)!.badge, "Hz");
+  assert.equal(getFieldDisplayMeta(srcHigh)!.range, "范围未限定");
+});
+
+test("structured vectors expose per-component units and limits", () => {
+  const { analysis } = loadSample();
+  const info = analysis.infoMap.speaker_landscape;
+  const byTag = (tag: string) => info.fields.find((field) => field.tag === tag)!;
+
+  // bass-mbdrc-tuning: 8 bands x 10 fields, modulo metadata.
+  const mbdrc = byTag("bass-mbdrc-tuning");
+  const mbdrcMeta = getFieldDisplayMeta(mbdrc)!;
+  assert.equal(mbdrcMeta.badge, "8 频带 × 10 字段 · 80 项");
+  assert.equal(mbdrcMeta.range, "逐项限幅（展开分量说明查看）");
+  assert.equal(mbdrcMeta.hasVectorDetails, true);
+  const mbdrcDetails = getVectorDetails(mbdrc)!;
+  assert.equal(mbdrcDetails.items.length, 10);
+  assert.equal(mbdrcDetails.items[0].label, "第 1 项 · 使能");
+  assert.equal(mbdrcDetails.items[0].badge, "标志");
+  assert.equal(mbdrcDetails.items[0].range, "限幅 0 / 1（0 = 整组忽略）");
+  assert.equal(mbdrcDetails.items[1].badge, "1/16 dB");
+  assert.equal(mbdrcDetails.items[1].range, "限幅 -2080 ~ 0（-130 ~ 0 dB）");
+  assert.equal(mbdrcDetails.items[7].badge, "ms");
+  assert.equal(mbdrcDetails.items[7].range, "限幅 1 ~ 1000 ms");
+  assert.equal(mbdrcDetails.items[9].badge, "1/16 dB");
+  assert.match(mbdrcDetails.note ?? "", /每 10 项循环一次（8 组 \/ 频带）/);
+  assert.equal(checkRangeViolation(mbdrc, mbdrc.original), null);
+
+  // Validate a bad component inside the 80-value array.
+  const parts = mbdrc.original.split(",");
+  parts[9] = "0";
+  parts[10] = "2"; // band 1 enable must be 0/1
+  assert.equal(
+    checkRangeViolation(mbdrc, parts.join(",")),
+    "第 11 项（使能）超出限幅 0 / 1（0 = 整组忽略），当前 2",
+  );
+
+  // virtual-bass-compressor-tuning: exact 7 components.
+  const comp = byTag("virtual-bass-compressor-tuning");
+  const compMeta = getFieldDisplayMeta(comp)!;
+  assert.equal(compMeta.badge, "虚拟低音压缩器 · 7 项");
+  const compDetails = getVectorDetails(comp)!;
+  assert.equal(compDetails.items.length, 7);
+  assert.equal(compDetails.items[0].range, "使能标志：≥ 1 为使能（0 = 关闭）");
+  assert.equal(compDetails.items[1].range, "限幅 -384 ~ 384");
+  assert.equal(compDetails.items[4].range, "限幅 ≤ 192");
+  assert.equal(compDetails.items[6].range, "文档未给出限幅");
+  assert.equal(checkRangeViolation(comp, comp.original), null);
+  assert.match(
+    checkRangeViolation(comp, "0,400,-544,80,32,30,32") ?? "",
+    /第 2 项超出限幅 -384 ~ 384/,
+  );
+
+  // Rendering config: Q15 angles and 0..3 flags.
+  const render = byTag("advanced-speaker-virtualizer-rendering-config");
+  assert.equal(getFieldDisplayMeta(render)!.badge, "渲染配置 · 8 项");
+  const renderDetails = getVectorDetails(render)!;
+  assert.equal(renderDetails.items[1].badge, "Q15");
+  assert.equal(renderDetails.items[1].range, "范围未限定");
+  assert.equal(renderDetails.items[4].badge, "枚举");
+  assert.equal(renderDetails.items[4].range, "限幅 0 ~ 3");
+  assert.equal(checkRangeViolation(render, render.original), null);
+  assert.match(
+    checkRangeViolation(render, "16,32603,11305,5079,1,3,4,1") ?? "",
+    /第 7 项（枚举 \/ 标志）超出限幅 0 ~ 3/,
+  );
+
+  // Mix matrix element: start channel + count + Q15 coefficients.
+  const element = byTag("element");
+  const elementMeta = getFieldDisplayMeta(element)!;
+  assert.equal(elementMeta.range, "格式与单位见分量说明");
+  const elementDetails = getVectorDetails(element)!;
+  assert.equal(elementDetails.items.length, 3);
+  assert.deepEqual(
+    elementDetails.items.map((item) => item.label),
+    ["第 1 项 · 起始输出通道", "第 2 项 · 系数个数 n", "第 3 项起（4 项） · Q15 系数"],
+  );
+  assert.equal(elementDetails.items[2].badge, "Q15");
+  assert.equal(elementDetails.items[2].hint, undefined);
+
+  // Enum modes use documented bounds.
+  const heightMode = byTag("height-filter-mode");
+  assert.equal(getFieldDisplayMeta(heightMode)!.badge, "模式");
+  assert.equal(getFieldDisplayMeta(heightMode)!.range, "限幅 0 / 1");
+  assert.match(
+    checkRangeViolation(heightMode, "2") ?? "",
+    /超出限幅 0 \/ 1，当前 2/,
+  );
+});
+
+test("sample tunings stay within documented hard limits (speaker/headphone)", () => {
+  const { analysis } = loadSample();
+  for (const name of ["speaker_landscape", "speaker_portrait", "headphone"]) {
+    const info = analysis.infoMap[name];
+    const draft = createInitialDraft(info);
+    const evaluation = evaluateFields(info.fields, draft.baseValues, draft.ruleInputs);
+    const warnings = Object.values(evaluation.byField)
+      .filter((fieldEval) => fieldEval.baseWarning)
+      .map((fieldEval) => `${fieldEval.field.label}: ${fieldEval.baseWarning}`);
+    assert.deepEqual(warnings, [], `${name} should have no base range warnings`);
+  }
+});
+
+test("range violations surface as non-blocking warnings for bases and rules", () => {
+  const { analysis, doc, drafts } = loadSample();
+  const info = analysis.infoMap.speaker_landscape;
+  const draft = drafts.speaker_landscape;
+  const gain = info.fields.find(
+    (field) => field.tag === "band_optimizer" && field.attr === "gain_left",
+  )!;
+
+  // Out-of-range base value.
+  draft.baseValues[gain.key] = "500";
+  let evaluation = evaluateFields(info.fields, draft.baseValues, draft.ruleInputs);
+  const fieldEval = evaluation.byField[gain.key];
+  assert.equal(fieldEval.baseError, undefined);
+  assert.match(fieldEval.baseWarning ?? "", /超出限幅 -480 ~ 480（-30 ~ \+30 dB）/);
+  assert.ok(fieldEval.warnings[7]);
+
+  let issues = collectDraftIssues(info, draft);
+  assert.equal(issues.errors.length, 0);
+  assert.ok(
+    issues.warnings.some(
+      (warning) =>
+        warning.kind === "range" &&
+        warning.fieldKey === gain.key &&
+        warning.message.startsWith("基准值超出限幅"),
+    ),
+  );
+  let generated = generateDaxDocument(doc, drafts, analysis.infoMap, analysis.eol);
+  // Existing range warnings do not block saving.
+  assert.equal(generated.errors.length, 0);
+  assert.ok(generated.warnings.some((warning) => warning.kind === "range" && warning.tuning === "speaker_landscape"));
+
+  // Rule results out of range.
+  draft.baseValues[gain.key] = "50";
+  draft.ruleInputs[gain.key] = "-70";
+  evaluation = evaluateFields(info.fields, draft.baseValues, draft.ruleInputs);
+  const ruleEval = evaluation.byField[gain.key];
+  assert.equal(ruleEval.values[7], "50");
+  assert.equal(ruleEval.values[15], "-510");
+  assert.equal(ruleEval.warnings[7], undefined);
+  assert.match(ruleEval.warnings[15] ?? "", /超出限幅 -480 ~ 480/);
+
+  issues = collectDraftIssues(info, draft);
+  assert.equal(issues.errors.length, 0);
+  const ruleWarning = issues.warnings.find(
+    (warning) => warning.kind === "range" && warning.fieldKey === gain.key,
+  );
+  assert.ok(ruleWarning);
+  assert.match(ruleWarning.message, /^规则结果在 L15 超出限幅 -480 ~ 480/);
+
+  generated = generateDaxDocument(doc, drafts, analysis.infoMap, analysis.eol);
+  assert.equal(generated.errors.length, 0);
+  assert.ok(generated.warnings.some((warning) => warning.kind === "range" && warning.fieldKey === gain.key));
 });
 
 test("numeric delta is centred on level 7", () => {

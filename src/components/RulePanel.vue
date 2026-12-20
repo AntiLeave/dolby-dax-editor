@@ -16,6 +16,7 @@ import {
   parseRuleInput,
   resolveBatchScope,
 } from "../core/dax";
+import { getFieldDisplayMeta } from "../core/units";
 import { shortValue } from "../utils/dom";
 import Icon from "./Icon.vue";
 import RuleInput from "./RuleInput.vue";
@@ -171,6 +172,10 @@ function fieldTag(field: FieldDef): string {
   return field.attr === "value" ? field.tag : `${field.tag}.${field.attr}`;
 }
 
+function fieldUnitBadge(field: FieldDef): string {
+  return getFieldDisplayMeta(field)?.badge ?? "";
+}
+
 function sequenceValue(item: ActiveRuleItem, level: number): string {
   return shortValue(item.fieldEval.values[level], 14);
 }
@@ -249,7 +254,7 @@ function issueText(issue: ValidationIssue): string {
           还有 {{ issues.errors.length - 3 }} 个错误，请查看字段红色提示。
         </div>
         <button
-          v-for="issue in issues.warnings.slice(0, 2)"
+          v-for="issue in issues.warnings.slice(0, 4)"
           :key="`w-${issue.kind}-${issue.message}`"
           type="button"
           class="issue-row warning"
@@ -261,6 +266,9 @@ function issueText(issue: ValidationIssue): string {
           <Icon name="info" :size="13" />
           <span>{{ issueText(issue) }}</span>
         </button>
+        <div v-if="issues.warnings.length > 4" class="issue-more">
+          还有 {{ issues.warnings.length - 4 }} 条提示，请查看对应字段的琥珀色标记。
+        </div>
       </div>
 
       <!-- Batch rule builder -->
@@ -366,6 +374,9 @@ function issueText(issue: ValidationIssue): string {
                 <span class="rule-field-label">{{ item.field.label }}</span>
                 <code class="rule-field-tag">{{ fieldTag(item.field) }}</code>
               </button>
+              <span v-if="fieldUnitBadge(item.field)" class="rule-unit">
+                {{ fieldUnitBadge(item.field) }}
+              </span>
               <button
                 type="button"
                 class="icon-button danger"
@@ -965,6 +976,19 @@ function issueText(issue: ValidationIssue): string {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.rule-unit {
+  flex: none;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: rgba(90, 209, 230, 0.08);
+  border: 1px solid rgba(90, 209, 230, 0.14);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 8.5px;
+  line-height: 1.5;
+  white-space: nowrap;
 }
 
 .icon-button {

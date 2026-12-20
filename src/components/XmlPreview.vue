@@ -103,10 +103,12 @@ async function copyXml(): Promise<void> {
       <div class="banner-body">
         <strong>{{ warnings.length }} 条提示</strong>
         <ul>
-          <li v-for="issue in warnings" :key="`${issue.tuning}-${issue.message}`">
+          <li v-for="issue in warnings.slice(0, 6)" :key="`${issue.tuning}-${issue.fieldKey ?? issue.message}`">
             <template v-if="issue.tuning">[{{ issue.tuning }}] </template>
+            <template v-if="issue.fieldLabel">{{ issue.fieldLabel }} · </template>
             {{ issue.message }}
           </li>
+          <li v-if="warnings.length > 6">…还有 {{ warnings.length - 6 }} 条提示（可在「基准编辑」中查看字段琥珀色标记）</li>
         </ul>
       </div>
     </div>

@@ -2,6 +2,7 @@
 import { computed, ref } from "vue";
 import type { EvaluationResult, FieldDef, TuningDraft, TuningInfo } from "../core/dax";
 import { LEVELS, LEVEL_CENTER } from "../core/dax";
+import { fieldValueConversion, getFieldDisplayMeta, type FieldDisplayMeta } from "../core/units";
 import { shortValue } from "../utils/dom";
 import CheckBox from "./CheckBox.vue";
 import Icon from "./Icon.vue";
@@ -18,6 +19,12 @@ const emit = defineEmits<{
 }>();
 
 const showAll = ref(false);
+
+const displayMetaMap = computed<Record<string, FieldDisplayMeta | null>>(() => {
+  const map: Record<string, FieldDisplayMeta | null> = {};
+  for (const field of props.info.fields) map[field.key] = getFieldDisplayMeta(field);
+  return map;
+});
 
 function hasRule(field: FieldDef): boolean {
   return props.evaluation.byField[field.key]?.parsedRule.kind !== "none";
@@ -55,6 +62,31 @@ function cellValue(field: FieldDef, level: number): string {
 
 function cellError(field: FieldDef, level: number): string | undefined {
   return fieldEval(field)?.errors[level];
+}
+
+function cellWarning(field: FieldDef, level: number): string | undefined {
+  const fe = fieldEval(field);
+  if (!fe || fe.errors[level]) return undefined;
+  return fe.warnings[level];
+}
+
+function cellTitle(field: FieldDef, level: number): string {
+  const error = cellError(field, level);
+  if (error) return error;
+  const warning = cellWarning(field, level);
+  if (warning) return warning;
+  const raw = cellValue(field, level);
+  const conversion = fieldValueConversion(field, raw);
+  return conversion ? `${raw}（${conversion}）` : raw;
+}
+
+function baseTitle(field: FieldDef): string {
+  const fe = fieldEval(field);
+  if (!fe) return "";
+  if (fe.baseError) return fe.baseError;
+  if (fe.baseWarning) return fe.baseWarning;
+  const conversion = fieldValueConversion(field, fe.baseValue);
+  return conversion ? `${fe.baseValue}（${conversion}）` : fe.baseValue;
 }
 
 function isChanged(field: FieldDef, level: number): boolean {
@@ -176,7 +208,14 @@ function ruleBadge(field: FieldDef): string {
                 </div>
                 <div class="param-meta">
                   <code>{{ subLabel(field) }}</code>
-                  <span class="base-chip" :title="fieldEval(field)?.baseValue">
+                  <span
+                    v-if="displayMetaMap[field.key]"
+                    class="param-unit"
+                    :title="displayMetaMap[field.key]?.hint ?? displayMetaMap[field.key]?.range"
+                  >
+                    {{ displayMetaMap[field.key]?.badge }}
+                  </span>
+                  <span class="base-chip" :title="baseTitle(field)">
                     {{ shortValue(fieldEval(field)?.baseValue, 18) }}
                   </span>
                 </div>
@@ -190,11 +229,15 @@ function ruleBadge(field: FieldDef): string {
                   active: previewLevel === level,
                   changed: isChanged(field, level),
                   error: Boolean(cellError(field, level)),
+                  warning: Boolean(cellWarning(field, level)),
                 }"
-                :title="cellError(field, level) ?? cellValue(field, level)"
+                :title="cellTitle(field, level)"
               >
                 <span v-if="cellError(field, level)" class="cell-err">错误</span>
-                <span v-else>{{ compactCell(cellValue(field, level)) }}</span>
+                <span v-else class="cell-content">
+                  <span v-if="cellWarning(field, level)" class="cell-warn-mark">!</span>
+                  {{ compactCell(cellValue(field, level)) }}
+                </span>
               </td>
             </tr>
           </tbody>
@@ -202,7 +245,7 @@ function ruleBadge(field: FieldDef): string {
       </div>
       <div class="matrix-footer">
         <span>
-          绿色表示该级结果与基准不同；点击表头级别可切换全局预览级别。
+          绿色表示该级结果与基准不同；琥珀色 <strong>!</strong> 表示超出逆向文档限幅（仅提示，不阻止保存）；点击表头级别可切换全局预览级别。
           <template v-if="hiddenCount > 0">
             已隐藏 {{ hiddenCount }} 个与基准完全一致的字段。
           </template>
@@ -210,6 +253,7 @@ function ruleBadge(field: FieldDef): string {
         <span class="matrix-legend">
           <span class="lg-dot center"></span> 中心级 L{{ LEVEL_CENTER }}
           <span class="lg-dot active"></span> 当前预览级 L{{ previewLevel }}
+          <span class="lg-dot warn"></span> 超出限幅提示
         </span>
       </div>
     </div>
@@ -596,6 +640,19 @@ function ruleBadge(field: FieldDef): string {
   flex: 1;
 }
 
+.param-unit {
+  flex: none;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: rgba(90, 209, 230, 0.08);
+  border: 1px solid rgba(90, 209, 230, 0.14);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 8.5px;
+  line-height: 1.45;
+  white-space: nowrap;
+}
+
 .base-chip {
   flex: none;
   max-width: 64px;
@@ -640,6 +697,40 @@ function ruleBadge(field: FieldDef): string {
 .value-cell.changed {
   color: var(--success);
   font-weight: 600;
+}
+
+.value-cell.warning,
+.value-cell.center.warning,
+.value-cell.active.warning {
+  color: var(--delta);
+  background: rgba(245, 184, 92, 0.08);
+  box-shadow: inset 1px 0 0 rgba(245, 184, 92, 0.24), inset -1px 0 0 rgba(245, 184, 92, 0.24);
+}
+
+.cell-content {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  max-width: 100%;
+  min-width: 0;
+  vertical-align: middle;
+}
+
+.cell-warn-mark {
+  flex: none;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--delta-soft);
+  color: var(--delta);
+  font-family: var(--font-mono);
+  font-size: 8px;
+  font-weight: 700;
+  line-height: 1;
 }
 
 .value-cell.error,
@@ -691,6 +782,16 @@ function ruleBadge(field: FieldDef): string {
 
 .lg-dot.active {
   background: var(--accent);
+}
+
+.lg-dot.warn {
+  background: var(--delta);
+  border-radius: 50%;
+}
+
+.matrix-footer strong {
+  color: var(--delta);
+  font-family: var(--font-mono);
 }
 
 @media (max-width: 1220px) {

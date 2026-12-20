@@ -13,6 +13,7 @@ import {
   LEVEL_END,
   LEVEL_START,
   RULE_EXAMPLES,
+  countImportedValues,
   parseRuleInput,
   resolveBatchScope,
 } from "../core/dax";
@@ -34,6 +35,7 @@ const emit = defineEmits<{
   (event: "clear-rules", keys: string[]): void;
   (event: "remove-rule", key: string): void;
   (event: "focus-field", key: string): void;
+  (event: "clear-all-imported"): void;
 }>();
 
 const scopeId = ref("selected");
@@ -52,6 +54,14 @@ watch(
 
 const parsedBatch = computed(() => parseRuleInput(batchRule.value));
 const isClearMode = computed(() => parsedBatch.value.kind === "none");
+
+const importedValueCount = computed(() => countImportedValues(props.evaluation));
+const importedFieldCount = computed(
+  () =>
+    Object.values(props.evaluation.byField).filter(
+      (fieldEval) => fieldEval.importedLevels.length > 0,
+    ).length,
+);
 
 const scopeOptions = computed(() => {
   const selected = new Set(props.selectedKeys);
@@ -234,6 +244,27 @@ function issueText(issue: ValidationIssue): string {
           每一级直接求值（包括 L7）；仅函数规则可能让 <code>_7</code> 不同于基准。
         </p>
       </div>
+
+      <!-- Imported per-level data -->
+      <section v-if="importedValueCount > 0" class="import-card">
+        <div class="import-card-head">
+          <span class="import-card-icon"><Icon name="layers" :size="13" /></span>
+          <strong>已导入 1–15 级数据</strong>
+          <button
+            type="button"
+            class="text-button danger"
+            title="清除所有来自文件的 1–15 级字段值，未设规则的字段将跟随基准"
+            @click="emit('clear-all-imported')"
+          >
+            清除全部
+          </button>
+        </div>
+        <p>
+          文件中的 <code>_1</code>–<code>_15</code> 已有数值已载入：
+          <strong>{{ importedFieldCount }}</strong> 个字段 / <strong>{{ importedValueCount }}</strong> 个级别值。
+          未设规则的字段会保留导入值，设置规则后由规则覆盖。
+        </p>
+      </section>
 
       <!-- Live issues -->
       <div v-if="issues.errors.length || issues.warnings.length" class="issue-stack">
@@ -602,6 +633,56 @@ function issueText(issue: ValidationIssue): string {
   height: 1px;
   background: var(--border);
   margin: 3px 0;
+}
+
+/* Imported per-level data */
+.import-card {
+  padding: 9px 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(110, 231, 168, 0.24);
+  background: rgba(110, 231, 168, 0.06);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.import-card-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.import-card-icon {
+  flex: none;
+  display: inline-flex;
+  color: var(--success);
+}
+
+.import-card-head strong {
+  flex: 1;
+  min-width: 0;
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--success);
+}
+
+.import-card p {
+  margin: 0;
+  font-size: 10px;
+  line-height: 1.55;
+  color: var(--text-muted);
+}
+
+.import-card p strong {
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-weight: 600;
+}
+
+.import-card p code {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  color: var(--text-secondary);
 }
 
 /* Issues */

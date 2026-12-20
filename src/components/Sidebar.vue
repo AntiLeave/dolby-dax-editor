@@ -45,6 +45,15 @@ const templateExample = computed(() => {
   return renderDeviceId(props.draft.deviceIdTemplate, selectedInfo.value.name, LEVEL_CENTER);
 });
 
+const importedValueCount = computed(() => {
+  if (!props.draft) return 0;
+  let count = 0;
+  for (const values of Object.values(props.draft.levelOverrides)) {
+    count += Object.keys(values).length;
+  }
+  return count;
+});
+
 function iconFor(info: TuningInfo): string {
   if (info.endpointType === "speaker") return "speaker";
   if (info.endpointType === "headphone") return "headphones";
@@ -225,6 +234,10 @@ function levelTitle(level: number): string {
               </p>
               <p class="template-placeholders">
                 占位符：<code>{level}</code> <code>{base}</code> <code>{prefix}</code> <code>{name}</code>
+              </p>
+              <p v-if="importedValueCount > 0" class="imported-note">
+                <Icon name="check" :size="12" />
+                已从文件导入 {{ importedValueCount }} 个 L1–L15 字段值，未设规则的字段保存时保留原值
               </p>
             </template>
           </div>
@@ -765,6 +778,23 @@ function levelTitle(level: number): string {
 
 .template-placeholders {
   color: var(--text-faint);
+}
+
+.imported-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  margin: 0;
+  padding-top: 7px;
+  border-top: 1px dashed var(--border);
+  font-size: 10px;
+  line-height: 1.5;
+  color: var(--success);
+}
+
+.imported-note svg {
+  flex: none;
+  margin-top: 2px;
 }
 
 /* Footer */

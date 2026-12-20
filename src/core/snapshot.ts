@@ -16,6 +16,7 @@ export function stableDraftsSnapshot(drafts: Record<string, TuningDraft>): strin
         deviceIdTemplate: draft.deviceIdTemplate,
         baseValues: sortedRecord(draft.baseValues),
         ruleInputs: sortedRecord(draft.ruleInputs),
+        levelOverrides: sortedLevelOverrides(draft.levelOverrides),
       };
     }),
   );
@@ -27,10 +28,25 @@ function sortedRecord(record: Record<string, string>): [string, string][] {
     .map((key) => [key, record[key]]);
 }
 
+function sortedLevelOverrides(
+  overrides: Record<number, Record<string, string>>,
+): [number, [string, string][]][] {
+  return Object.keys(overrides)
+    .map(Number)
+    .filter((level) => Number.isFinite(level))
+    .sort((a, b) => a - b)
+    .map((level) => [level, sortedRecord(overrides[level])]);
+}
+
 export function cloneDraft(draft: TuningDraft): TuningDraft {
+  const levelOverrides: Record<number, Record<string, string>> = {};
+  for (const [level, values] of Object.entries(draft.levelOverrides)) {
+    levelOverrides[Number(level)] = { ...values };
+  }
   return {
     baseValues: { ...draft.baseValues },
     ruleInputs: { ...draft.ruleInputs },
+    levelOverrides,
     enabled: draft.enabled,
     deviceIdTemplate: draft.deviceIdTemplate,
   };

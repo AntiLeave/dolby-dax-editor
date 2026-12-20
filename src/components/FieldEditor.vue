@@ -41,6 +41,7 @@ const emit = defineEmits<{
   (event: "update-base", key: string, value: string): void;
   (event: "update-rule", key: string, value: string): void;
   (event: "set-selection", keys: string[], selected: boolean): void;
+  (event: "clear-imported", keys: string[]): void;
 }>();
 
 const searchText = ref("");
@@ -253,6 +254,20 @@ function ruleWarningTitle(field: FieldDef): string {
 function ruleWarningText(field: FieldDef): string {
   const warning = ruleRangeWarning(field);
   return warning ? `L${warning.level} ${warning.message}` : "";
+}
+
+function importedLevels(field: FieldDef): number[] {
+  return fieldEval(field)?.importedLevels ?? [];
+}
+
+function importedTitle(field: FieldDef): string {
+  const levels = importedLevels(field);
+  if (levels.length === 0) return "";
+  const shown =
+    levels.length <= 6
+      ? levels.map((level) => `L${level}`).join("、")
+      : `L${levels[0]}–L${levels[levels.length - 1]} 等 ${levels.length} 级`;
+  return `该字段在 ${shown} 使用从文件导入的数值（未设规则时保留，设置变换规则后由规则覆盖）。点击可清除导入值，使各级跟随基准。`;
 }
 
 function rowHasError(row: BandRow): boolean {
@@ -482,6 +497,15 @@ watch(
                     <div v-if="baseConversion(row.fields[attr])" class="unit-conv">
                       {{ baseConversion(row.fields[attr]) }}
                     </div>
+                    <button
+                      v-if="importedLevels(row.fields[attr]).length > 0"
+                      type="button"
+                      class="imported-chip"
+                      :title="importedTitle(row.fields[attr])"
+                      @click="emit('clear-imported', [row.fields[attr].key])"
+                    >
+                      导入 {{ importedLevels(row.fields[attr]).length }} 级
+                    </button>
                     <div
                       v-if="baseWarning(row.fields[attr])"
                       class="cell-warning compact"
@@ -583,6 +607,15 @@ watch(
               <span class="field-label">{{ field.label }}</span>
               <span v-if="field.kind === 'vector'" class="kind-badge">数组</span>
               <span v-else-if="field.kind === 'bool'" class="kind-badge bool">开关</span>
+              <button
+                v-if="importedLevels(field).length > 0"
+                type="button"
+                class="imported-chip"
+                :title="importedTitle(field)"
+                @click="emit('clear-imported', [field.key])"
+              >
+                导入 {{ importedLevels(field).length }} 级
+              </button>
             </div>
             <code class="name-sub">{{ fieldSub(field) }}</code>
             <div v-if="displayMetaMap[field.key]" class="field-meta-line">
@@ -1520,6 +1553,37 @@ watch(
   background: rgba(90, 209, 230, 0.08);
   color: var(--accent);
   border-color: rgba(90, 209, 230, 0.16);
+}
+
+.imported-chip {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  margin-top: 2px;
+  border-radius: 4px;
+  border: 1px solid rgba(110, 231, 168, 0.28);
+  background: rgba(110, 231, 168, 0.08);
+  color: var(--success);
+  font-family: var(--font-sans);
+  font-size: 9px;
+  line-height: 1.4;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background 0.14s ease,
+    border-color 0.14s ease,
+    color 0.14s ease;
+}
+
+.imported-chip:hover {
+  border-color: rgba(255, 107, 129, 0.45);
+  background: var(--danger-soft);
+  color: #ff9caa;
+}
+
+.name-line .imported-chip {
+  margin-top: 0;
 }
 
 .field-base,

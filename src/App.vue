@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch 
 import sampleXml from "./assets/dax-default.xml?raw";
 import ConfirmDialog from "./components/ConfirmDialog.vue";
 import FieldEditor from "./components/FieldEditor.vue";
+import FrequencyChart from "./components/FrequencyChart.vue";
 import Icon from "./components/Icon.vue";
 import LevelPreview from "./components/LevelPreview.vue";
 import RulePanel from "./components/RulePanel.vue";
@@ -25,10 +26,11 @@ import type { DocumentAnalysis, TuningDraft } from "./core/dax";
 import { parseXml, type XmlDocument } from "./core/xml";
 import { openXmlFile, saveXmlFile, supportsFileSystemAccess } from "./services/file";
 
-type TabId = "edit" | "levels" | "xml";
+type TabId = "edit" | "curve" | "levels" | "xml";
 
 const TABS: { id: TabId; label: string; icon: string }[] = [
   { id: "edit", label: "基准编辑", icon: "sliders" },
+  { id: "curve", label: "频率曲线", icon: "wave" },
   { id: "levels", label: "级别总览", icon: "layers" },
   { id: "xml", label: "XML 输出", icon: "code" },
 ];
@@ -74,6 +76,7 @@ const evaluation = computed(() => {
     selectedInfo.value.fields,
     selectedDraft.value.baseValues,
     selectedDraft.value.ruleInputs,
+    selectedDraft.value.levelOverrides,
   );
 });
 
@@ -185,8 +188,16 @@ function loadText(
     focusedKey.value = null;
 
     if (notify) {
+      let importedValueCount = 0;
+      for (const info of parsed.infos) {
+        for (const values of Object.values(info.variantValues)) {
+          importedValueCount += Object.keys(values).length;
+        }
+      }
+      const importNote =
+        importedValueCount > 0 ? ` · 已导入 1–15 级 ${importedValueCount} 个字段值` : "";
       showToast(
-        `已载入 ${name} · ${parsed.infos.length} 个基准调音 / 共 ${parsed.tuningCount} 个调音`,
+        `已载入 ${name} · ${parsed.infos.length} 个基准调音 / 共 ${parsed.tuningCount} 个调音${importNote}`,
         "success",
       );
     }
@@ -338,6 +349,35 @@ function removeRule(key: string): void {
   touchDraft((draft) => {
     delete draft.ruleInputs[key];
   });
+}
+
+async function clearImportedValues(keys: string[]): Promise<void> {
+  if (!selectedName.value || !selectedDraft.value || keys.length === 0) return;
+  const confirmed = await askConfirm({
+    title: "清除导入值？",
+    message: `将清除 ${keys.length} 个字段在 L1–L15 中来自导入文件的数值；未设置规则的字段会改为跟随基准值。`,
+    confirmText: "清除导入值",
+    tone: "danger",
+  });
+  if (!confirmed) return;
+  touchDraft((draft) => {
+    for (const level of LEVELS) {
+      const map = draft.levelOverrides[level];
+      if (!map) continue;
+      for (const key of keys) delete map[key];
+      if (Object.keys(map).length === 0) delete draft.levelOverrides[level];
+    }
+  });
+  showToast(`已清除 ${keys.length} 个字段的导入值`, "info");
+}
+
+function clearAllImportedValues(): void {
+  if (!selectedDraft.value) return;
+  const keys = new Set<string>();
+  for (const map of Object.values(selectedDraft.value.levelOverrides)) {
+    for (const key of Object.keys(map)) keys.add(key);
+  }
+  void clearImportedValues([...keys]);
 }
 
 function setSelection(keys: string[], selected: boolean): void {
@@ -610,6 +650,15 @@ onBeforeUnmount(() => {
             @update-base="updateBase"
             @update-rule="updateRule"
             @set-selection="setSelection"
+            @clear-imported="clearImportedValues"
+          />
+
+          <FrequencyChart
+            v-else-if="activeTab === 'curve'"
+            :info="selectedInfo"
+            :evaluation="evaluation"
+            :preview-level="previewLevel"
+            @select-level="selectLevel"
           />
 
           <LevelPreview
@@ -642,6 +691,7 @@ onBeforeUnmount(() => {
         @clear-rules="clearRules"
         @remove-rule="removeRule"
         @focus-field="focusField"
+        @clear-all-imported="clearAllImportedValues"
       />
     </div>
 
@@ -1069,6 +1119,15 @@ onBeforeUnmount(() => {
 @media (max-width: 1280px) {
   .workspace {
     padding: 14px 14px 0;
+  }
+
+  .workspace-head {
+    flex-wrap: wrap;
+    align-items: flex-start;
+  }
+
+  .tabs {
+    align-self: flex-end;
   }
 
   .bench-sub {

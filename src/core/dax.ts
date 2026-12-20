@@ -8,6 +8,7 @@ import {
   getAttr,
   isWhitespaceText,
   parseXml,
+  removeAttr,
   serializeXml,
   setAttr,
   type XmlDocument,
@@ -88,6 +89,18 @@ export interface TuningInfo {
   outputChannels: string;
   attrs: Record<string, string>;
   variantLevels: number[];
+  /**
+   * Field values already present in the imported `_1 … _15` variant tunings,
+   * keyed by level then field key. Only values differing from the base tuning
+   * are stored so untouched fields keep following the base value.
+   */
+  variantValues: Record<number, Record<string, string>>;
+  /**
+   * Field keys that are absent in an imported variant tuning (for example the
+   * shorter `_6 … _14` blocks in dax-default.xml). Regeneration keeps them
+   * absent for fields without a rule so the file structure stays faithful.
+   */
+  variantMissingFields: Record<number, string[]>;
   fields: FieldDef[];
   groups: GroupDef[];
   deviceEndpointPort: string;
@@ -107,6 +120,12 @@ export interface DocumentAnalysis {
 export interface TuningDraft {
   baseValues: Record<string, string>;
   ruleInputs: Record<string, string>;
+  /**
+   * Per-level field values imported from existing `_1 … _15` tunings (or
+   * edited per level). A field with no rule uses its level override when
+   * present; setting a rule overrides these values for all levels.
+   */
+  levelOverrides: Record<number, Record<string, string>>;
   enabled: boolean;
   deviceIdTemplate: string;
 }
@@ -184,6 +203,12 @@ export function normalizeBaseValue(field: FieldDef, raw: string): string {
     case "text":
       return trimmed;
   }
+}
+
+/** Normalizes a field value if it is valid for the field; returns null otherwise. */
+export function normalizeFieldValue(field: FieldDef, raw: string): string | null {
+  if (validateBaseValue(field, raw) !== null) return null;
+  return normalizeBaseValue(field, raw);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -677,6 +702,8 @@ export interface FieldEvaluation {
   values: Record<number, string>;
   errors: Record<number, string>;
   warnings: Record<number, string>;
+  /** Levels whose value comes from an imported / per-level override (no rule set). */
+  importedLevels: number[];
   changedAtCenter: boolean;
 }
 
@@ -688,18 +715,22 @@ export interface EvaluationResult {
   activeRuleCount: number;
   invalidRuleCount: number;
   centerOverriddenKeys: string[];
+  /** Fields whose center-level value differs from base only because of imported data. */
+  centerImportedKeys: string[];
 }
 
 export function evaluateFields(
   fields: FieldDef[],
   baseValues: Record<string, string>,
   ruleInputs: Record<string, string>,
+  levelOverrides: Record<number, Record<string, string>> = {},
 ): EvaluationResult {
   const byField: Record<string, FieldEvaluation> = {};
   const levels: EvaluationResult["levels"] = {};
   const baseErrors: Record<string, string> = {};
   const ruleErrors: Record<string, string> = {};
   const centerOverriddenKeys: string[] = [];
+  const centerImportedKeys: string[] = [];
   let activeRuleCount = 0;
   let invalidRuleCount = 0;
 
@@ -724,6 +755,7 @@ export function evaluateFields(
     const values: Record<number, string> = {};
     const errors: Record<number, string> = {};
     const warnings: Record<number, string> = {};
+    const importedLevels: number[] = [];
     let ruleError: string | undefined;
 
     for (const level of LEVELS) {
@@ -732,6 +764,22 @@ export function evaluateFields(
         errors[level] = baseError;
         continue;
       }
+
+      // Imported per-level values apply only while no rule is set for the field.
+      if (parsedRule.kind === "none") {
+        const overrideRaw = levelOverrides[level]?.[field.key];
+        if (overrideRaw !== undefined) {
+          const normalizedOverride = normalizeFieldValue(field, overrideRaw);
+          if (normalizedOverride !== null) {
+            values[level] = normalizedOverride;
+            importedLevels.push(level);
+            const warning = checkRangeViolation(field, normalizedOverride);
+            if (warning) warnings[level] = warning;
+            continue;
+          }
+        }
+      }
+
       try {
         values[level] = evaluateFieldAtLevel(field, parsedRule, baseValue, level);
         const warning = checkRangeViolation(field, values[level]);
@@ -752,6 +800,13 @@ export function evaluateFields(
     if (parsedRule.kind === "function" && !ruleError && changedAtCenter) {
       centerOverriddenKeys.push(field.key);
     }
+    if (
+      parsedRule.kind === "none" &&
+      importedLevels.includes(LEVEL_CENTER) &&
+      changedAtCenter
+    ) {
+      centerImportedKeys.push(field.key);
+    }
 
     byField[field.key] = {
       field,
@@ -764,6 +819,7 @@ export function evaluateFields(
       values,
       errors,
       warnings,
+      importedLevels,
       changedAtCenter,
     };
 
@@ -781,6 +837,7 @@ export function evaluateFields(
     activeRuleCount,
     invalidRuleCount,
     centerOverriddenKeys,
+    centerImportedKeys,
   };
 }
 
@@ -833,7 +890,7 @@ export function analyzeDocument(doc: XmlDocument, source = ""): DocumentAnalysis
     if (!name) continue;
     const endpointType = getAttr(tuning, "endpoint_type") ?? "";
     const orientation = getAttr(tuning, "orientation") ?? "";
-    const variantInfoList: { level: number; deviceId?: string }[] = [];
+    const variantInfoList: { level: number; deviceId?: string; element: XmlElement }[] = [];
 
     for (const other of tuningElements) {
       const otherName = getAttr(other, "name") ?? "";
@@ -843,6 +900,7 @@ export function analyzeDocument(doc: XmlDocument, source = ""): DocumentAnalysis
       variantInfoList.push({
         level: parsed.level,
         deviceId: firstDevice ? getAttr(firstDevice, "id") : undefined,
+        element: other,
       });
     }
     variantInfoList.sort((a, b) => a.level - b.level);
@@ -861,6 +919,32 @@ export function analyzeDocument(doc: XmlDocument, source = ""): DocumentAnalysis
     const attrs: Record<string, string> = {};
     for (const attr of tuning.attrs) attrs[attr.name] = attr.value;
 
+    // Import existing per-level values from the variant tunings so previously
+    // edited `_1 … _15` content is shown and preserved instead of overwritten.
+    const baseNormalized = new Map<string, string>();
+    for (const field of fields) {
+      baseNormalized.set(field.key, normalizeFieldValue(field, field.original) ?? field.original.trim());
+    }
+    const variantValues: Record<number, Record<string, string>> = {};
+    const variantMissingFields: Record<number, string[]> = {};
+    for (const variant of variantInfoList) {
+      const overrides: Record<string, string> = {};
+      const missing: string[] = [];
+      for (const field of fields) {
+        const target = resolveElementPath(variant.element, field.path);
+        const raw = target ? getAttr(target, field.attr) : undefined;
+        if (raw === undefined) {
+          missing.push(field.key);
+          continue;
+        }
+        const normalized = normalizeFieldValue(field, raw);
+        if (normalized === null) continue;
+        if (normalized !== baseNormalized.get(field.key)) overrides[field.key] = normalized;
+      }
+      if (Object.keys(overrides).length > 0) variantValues[variant.level] = overrides;
+      if (missing.length > 0) variantMissingFields[variant.level] = missing;
+    }
+
     const info: TuningInfo = {
       name,
       displayName: tuningDisplayName(name),
@@ -872,6 +956,8 @@ export function analyzeDocument(doc: XmlDocument, source = ""): DocumentAnalysis
       outputChannels: getAttr(tuning, "output_channels") ?? "—",
       attrs,
       variantLevels: variantInfoList.map((variant) => variant.level),
+      variantValues,
+      variantMissingFields,
       fields,
       groups,
       deviceEndpointPort: endpointPort,
@@ -898,9 +984,14 @@ export function createInitialDraft(info: TuningInfo): TuningDraft {
   for (const field of info.fields) {
     baseValues[field.key] = field.original;
   }
+  const levelOverrides: Record<number, Record<string, string>> = {};
+  for (const [levelText, values] of Object.entries(info.variantValues)) {
+    levelOverrides[Number(levelText)] = { ...values };
+  }
   return {
     baseValues,
     ruleInputs: {},
+    levelOverrides,
     enabled: info.defaultEnabled,
     deviceIdTemplate: info.defaultDeviceIdTemplate,
   };
@@ -967,7 +1058,12 @@ export function collectDraftIssues(
 ): { errors: ValidationIssue[]; warnings: ValidationIssue[] } {
   const errors: ValidationIssue[] = [];
   const warnings: ValidationIssue[] = [];
-  const evaluation = evaluateFields(info.fields, draft.baseValues, draft.ruleInputs);
+  const evaluation = evaluateFields(
+    info.fields,
+    draft.baseValues,
+    draft.ruleInputs,
+    draft.levelOverrides,
+  );
 
   for (const field of info.fields) {
     const fieldEval = evaluation.byField[field.key];
@@ -1003,7 +1099,7 @@ export function collectDraftIssues(
         message: `设备 ID 模板无效：${templateCheck.error ?? "未知错误"}`,
       });
     }
-    if (evaluation.activeRuleCount === 0) {
+    if (evaluation.activeRuleCount === 0 && countImportedValues(evaluation) === 0) {
       warnings.push({
         tuning: info.name,
         kind: "rule",
@@ -1026,6 +1122,15 @@ export function collectDraftIssues(
   }
   warnings.push(...buildRangeWarnings(info, draft, evaluation));
   return { errors, warnings };
+}
+
+/** Total number of per-level values currently coming from imported overrides. */
+export function countImportedValues(evaluation: EvaluationResult): number {
+  let count = 0;
+  for (const fieldEval of Object.values(evaluation.byField)) {
+    count += fieldEval.importedLevels.length;
+  }
+  return count;
 }
 
 export interface GenerationStats {
@@ -1082,6 +1187,23 @@ function replaceSeriesInRoot(
   root.children = filtered;
 }
 
+function removeElements(parent: XmlElement, targets: Set<XmlElement>): void {
+  const next: XmlNode[] = [];
+  for (const child of parent.children) {
+    if (child.type === "element") {
+      if (targets.has(child)) {
+        // Also drop the indentation text node preceding the removed element so
+        // no blank line is left behind in the generated XML.
+        if (next.length > 0 && isWhitespaceText(next[next.length - 1])) next.pop();
+        continue;
+      }
+      removeElements(child, targets);
+    }
+    next.push(child);
+  }
+  parent.children = next;
+}
+
 function buildSeriesTuning(
   baseElement: XmlElement,
   info: TuningInfo,
@@ -1089,6 +1211,8 @@ function buildSeriesTuning(
   level: number,
   levelValues: Record<string, string>,
   eol: string,
+  missingFieldKeys: Set<string> = new Set(),
+  ruledKeys: Set<string> = new Set(),
 ): XmlElement {
   const clone = cloneNode(baseElement);
   setAttr(clone, "name", `${info.name}_${level}`);
@@ -1112,10 +1236,24 @@ function buildSeriesTuning(
   children.push({ type: "text", value: `${eol}  ` });
   clone.children = children;
 
+  const emptied = new Set<XmlElement>();
   for (const field of info.fields) {
     const target = resolveElementPath(clone, field.path);
     if (!target) continue;
     setAttr(target, field.attr, levelValues[field.key] ?? field.original);
+  }
+
+  // Keep fields that were absent in the imported variant absent unless the
+  // user explicitly defined a rule for them.
+  if (missingFieldKeys.size > 0) {
+    for (const field of info.fields) {
+      if (!missingFieldKeys.has(field.key) || ruledKeys.has(field.key)) continue;
+      const target = resolveElementPath(clone, field.path);
+      if (!target) continue;
+      removeAttr(target, field.attr);
+      if (target.selfClosing && target.attrs.length === 0) emptied.add(target);
+    }
+    if (emptied.size > 0) removeElements(clone, emptied);
   }
   return clone;
 }
@@ -1150,7 +1288,12 @@ export function generateDaxDocument(
     stats.baseTunings++;
     stats.fieldCount += info.fields.length;
 
-    const evaluation = evaluateFields(info.fields, draft.baseValues, draft.ruleInputs);
+    const evaluation = evaluateFields(
+      info.fields,
+      draft.baseValues,
+      draft.ruleInputs,
+      draft.levelOverrides,
+    );
     const normalizedBase: Record<string, string> = {};
 
     for (const field of info.fields) {
@@ -1193,7 +1336,7 @@ export function generateDaxDocument(
         });
       }
 
-      if (evaluation.activeRuleCount === 0) {
+      if (evaluation.activeRuleCount === 0 && countImportedValues(evaluation) === 0) {
         warnings.push({
           tuning: info.name,
           kind: "rule",
@@ -1245,10 +1388,18 @@ export function generateDaxDocument(
 
     if (!draft.enabled) continue;
 
+    const ruledKeys = new Set<string>();
+    for (const field of info.fields) {
+      if (evaluation.byField[field.key]?.parsedRule.kind !== "none") ruledKeys.add(field.key);
+    }
+
     const clones: XmlElement[] = [];
     for (let level = LEVEL_END; level >= LEVEL_START; level--) {
       const levelValues = evaluation.levels[level]?.values ?? normalizedBase;
-      clones.push(buildSeriesTuning(baseElement, info, draft, level, levelValues, eol));
+      const missing = new Set(info.variantMissingFields[level] ?? []);
+      clones.push(
+        buildSeriesTuning(baseElement, info, draft, level, levelValues, eol, missing, ruledKeys),
+      );
     }
     replaceSeriesInRoot(root, info.name, clones, eol);
     stats.generatedSeries++;

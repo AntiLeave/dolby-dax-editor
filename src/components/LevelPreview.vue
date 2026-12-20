@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 import type { EvaluationResult, FieldDef, TuningDraft, TuningInfo } from "../core/dax";
-import { LEVELS, LEVEL_CENTER } from "../core/dax";
+import { LEVELS, LEVEL_CENTER, countImportedValues } from "../core/dax";
 import { fieldValueConversion, getFieldDisplayMeta, type FieldDisplayMeta } from "../core/units";
 import { shortValue } from "../utils/dom";
 import CheckBox from "./CheckBox.vue";
@@ -70,6 +70,10 @@ function cellWarning(field: FieldDef, level: number): string | undefined {
   return fe.warnings[level];
 }
 
+function isImported(field: FieldDef, level: number): boolean {
+  return fieldEval(field)?.importedLevels.includes(level) ?? false;
+}
+
 function cellTitle(field: FieldDef, level: number): string {
   const error = cellError(field, level);
   if (error) return error;
@@ -77,8 +81,34 @@ function cellTitle(field: FieldDef, level: number): string {
   if (warning) return warning;
   const raw = cellValue(field, level);
   const conversion = fieldValueConversion(field, raw);
-  return conversion ? `${raw}（${conversion}）` : raw;
+  const suffix = isImported(field, level) ? " · 导入值" : "";
+  return `${conversion ? `${raw}（${conversion}）` : raw}${suffix}`;
 }
+
+function hasImported(field: FieldDef): boolean {
+  return (fieldEval(field)?.importedLevels.length ?? 0) > 0;
+}
+
+const importedFieldCount = computed(
+  () => props.info.fields.filter((field) => hasImported(field)).length,
+);
+const importedValueCount = computed(() => countImportedValues(props.evaluation));
+
+const centerSummary = computed(() => {
+  if (props.evaluation.centerOverriddenKeys.length > 0) {
+    return {
+      text: `被 ${props.evaluation.centerOverriddenKeys.length} 个函数覆盖`,
+      cls: "fn-color",
+    };
+  }
+  if (props.evaluation.centerImportedKeys.length > 0) {
+    return {
+      text: `${props.evaluation.centerImportedKeys.length} 字段不同（导入）`,
+      cls: "imported-color",
+    };
+  }
+  return { text: "与基准一致", cls: "ok" };
+});
 
 function baseTitle(field: FieldDef): string {
   const fe = fieldEval(field);
@@ -127,14 +157,46 @@ function ruleBadge(field: FieldDef): string {
         </div>
         <div class="summary-item">
           <span class="summary-label">中心级 L{{ LEVEL_CENTER }}</span>
-          <strong class="summary-value" :class="evaluation.centerOverriddenKeys.length > 0 ? 'fn-color' : 'ok'">
-            {{ evaluation.centerOverriddenKeys.length > 0 ? `被 ${evaluation.centerOverriddenKeys.length} 个函数覆盖` : "与基准一致" }}
+          <strong
+            class="summary-value"
+            :class="centerSummary.cls"
+            :title="
+              evaluation.centerOverriddenKeys.length > 0
+                ? `被 ${evaluation.centerOverriddenKeys.length} 个函数规则覆盖，_7 将不再等于基准`
+                : evaluation.centerImportedKeys.length > 0
+                  ? `${evaluation.centerImportedKeys.length} 个字段的 L7 值与基准不同（来自导入文件）`
+                  : '中心级 L7 与基准一致'
+            "
+          >
+            {{ centerSummary.text }}
+          </strong>
+        </div>
+        <div class="summary-item">
+          <span class="summary-label">导入的级别值</span>
+          <strong
+            class="summary-value"
+            :class="importedValueCount > 0 ? 'imported-color' : 'muted'"
+            :title="
+              importedValueCount > 0
+                ? `${importedFieldCount} 个字段在 L1–L15 使用导入值（共 ${importedValueCount} 个级别值）`
+                : '没有来自文件 _1–_15 的差异值'
+            "
+          >
+            {{
+              importedValueCount > 0
+                ? `${importedFieldCount} 字段 · ${importedValueCount} 值`
+                : "无"
+            }}
           </strong>
         </div>
         <div class="summary-item">
           <span class="summary-label">系列输出</span>
-          <strong class="summary-value" :class="draft.enabled ? 'ok' : 'muted'">
-            {{ draft.enabled ? "保存时生成 1–15 级" : "未启用（保留原系列）" }}
+          <strong
+            class="summary-value"
+            :class="draft.enabled ? 'ok' : 'muted'"
+            :title="draft.enabled ? '保存时生成 1–15 级' : '未启用系列生成（保留文件中原系列）'"
+          >
+            {{ draft.enabled ? "生成 1–15 级" : "保留原系列" }}
           </strong>
         </div>
       </div>
@@ -215,6 +277,13 @@ function ruleBadge(field: FieldDef): string {
                   >
                     {{ displayMetaMap[field.key]?.badge }}
                   </span>
+                  <span
+                    v-if="hasImported(field)"
+                    class="imported-tag"
+                    :title="`该字段在 ${fieldEval(field)?.importedLevels.length} 个级别使用从文件导入的数值`"
+                  >
+                    导入
+                  </span>
                   <span class="base-chip" :title="baseTitle(field)">
                     {{ shortValue(fieldEval(field)?.baseValue, 18) }}
                   </span>
@@ -228,6 +297,7 @@ function ruleBadge(field: FieldDef): string {
                   center: level === LEVEL_CENTER,
                   active: previewLevel === level,
                   changed: isChanged(field, level),
+                  imported: isImported(field, level),
                   error: Boolean(cellError(field, level)),
                   warning: Boolean(cellWarning(field, level)),
                 }"
@@ -280,15 +350,15 @@ function ruleBadge(field: FieldDef): string {
   flex: 1;
   min-width: 0;
   display: grid;
-  grid-template-columns: repeat(4, minmax(120px, 1fr));
-  gap: 8px;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 7px;
 }
 
 .summary-item {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  padding: 9px 11px;
+  gap: 3px;
+  padding: 8px 9px;
   border-radius: 10px;
   border: 1px solid var(--border);
   background: var(--bg-panel);
@@ -296,19 +366,24 @@ function ruleBadge(field: FieldDef): string {
 }
 
 .summary-label {
-  font-size: 10px;
+  font-size: 9.5px;
   color: var(--text-faint);
-  letter-spacing: 0.03em;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
 }
 
 .summary-value {
-  font-size: 11.5px;
+  font-size: 10.5px;
   font-weight: 600;
   color: var(--text);
   font-family: var(--font-mono);
-  white-space: nowrap;
+  line-height: 1.45;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
   overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .summary-value.ok {
@@ -320,6 +395,9 @@ function ruleBadge(field: FieldDef): string {
 }
 .summary-value.fn-color {
   color: var(--fn);
+}
+.summary-value.imported-color {
+  color: var(--success);
 }
 
 .invalid-note {
@@ -653,6 +731,18 @@ function ruleBadge(field: FieldDef): string {
   white-space: nowrap;
 }
 
+.imported-tag {
+  flex: none;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: rgba(110, 231, 168, 0.1);
+  border: 1px solid rgba(110, 231, 168, 0.24);
+  color: var(--success);
+  font-size: 8.5px;
+  line-height: 1.45;
+  white-space: nowrap;
+}
+
 .base-chip {
   flex: none;
   max-width: 64px;
@@ -697,6 +787,11 @@ function ruleBadge(field: FieldDef): string {
 .value-cell.changed {
   color: var(--success);
   font-weight: 600;
+}
+
+.value-cell.imported .cell-content {
+  text-decoration: underline dotted rgba(110, 231, 168, 0.55);
+  text-underline-offset: 3px;
 }
 
 .value-cell.warning,
@@ -796,7 +891,7 @@ function ruleBadge(field: FieldDef): string {
 
 @media (max-width: 1220px) {
   .preview-summary {
-    grid-template-columns: repeat(2, minmax(120px, 1fr));
+    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 }
 </style>

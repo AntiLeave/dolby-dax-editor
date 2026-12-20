@@ -35,6 +35,17 @@ import {
   getFieldDisplayMeta,
   getVectorDetails,
 } from "../src/core/units.ts";
+import {
+  CHART_FREQ_MAX,
+  CHART_FREQ_MIN,
+  buildDbDomain,
+  buildFrequencyTicks,
+  formatDbValue,
+  formatFrequencyTick,
+  isMajorFrequencyTick,
+  logFrequencyPosition,
+} from "../src/core/chart.ts";
+import { cloneDraft, stableDraftsSnapshot } from "../src/core/snapshot.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const samplePath = resolve(here, "../src/assets/dax-default.xml");
@@ -328,6 +339,45 @@ test("range violations surface as non-blocking warnings for bases and rules", ()
   assert.ok(generated.warnings.some((warning) => warning.kind === "range" && warning.fieldKey === gain.key));
 });
 
+test("frequency chart uses a log frequency axis and nice dB ticks", () => {
+  // Log scale: 20 Hz..20 kHz across the full axis width.
+  assert.equal(logFrequencyPosition(CHART_FREQ_MIN), 0);
+  assert.equal(logFrequencyPosition(CHART_FREQ_MAX), 1);
+  assert.ok(Math.abs(logFrequencyPosition(200) - 1 / 3) < 1e-9);
+  assert.ok(Math.abs(logFrequencyPosition(2000) - 2 / 3) < 1e-9);
+  // 20 bands of the DAX file are monotonically increasing on the axis.
+  const bands = [47, 141, 234, 328, 469, 656, 844, 1031, 1313, 1688, 2250, 3000, 3750, 4688, 5813, 7125, 9000, 11250, 13875, 19688];
+  const positions = bands.map((f) => logFrequencyPosition(f));
+  assert.ok(positions.every((p, i) => i === 0 || p > positions[i - 1]));
+  // Out-of-range frequencies are clamped to the axis edges.
+  assert.equal(logFrequencyPosition(5), 0);
+  assert.equal(logFrequencyPosition(50000), 1);
+
+  // Axis ticks: 1-2-5 major ticks per decade, plus minor ticks.
+  const ticks = buildFrequencyTicks();
+  assert.deepEqual(ticks.filter(isMajorFrequencyTick), [20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000]);
+  assert.ok(ticks.includes(47) === false); // data points are not axis ticks
+  assert.ok(ticks.includes(300) && ticks.includes(4000) && ticks.includes(15000));
+  assert.equal(formatFrequencyTick(1000), "1k");
+  assert.equal(formatFrequencyTick(20000), "20k");
+  assert.equal(formatFrequencyTick(50), "50");
+
+  // dB axis: always includes 0 dB and covers the data with a nice step.
+  const domain = buildDbDomain([-6.875, 3.125]);
+  assert.equal(domain.min, -8);
+  assert.equal(domain.max, 4);
+  assert.equal(domain.step, 2);
+  assert.deepEqual(domain.ticks, [-8, -6, -4, -2, 0, 2, 4]);
+
+  const flat = buildDbDomain([0, 0]);
+  assert.ok(flat.min <= 0 && flat.max >= 0);
+  assert.ok(flat.ticks.includes(0));
+  assert.equal(formatDbValue(3.125), "+3.13 dB");
+  assert.equal(formatDbValue(-6.875), "-6.88 dB");
+  assert.equal(formatDbValue(0), "0.00 dB");
+  assert.equal(formatDbValue(null), "—");
+});
+
 test("numeric delta is centred on level 7", () => {
   const { analysis } = loadSample();
   const landscape = analysis.infoMap.speaker_landscape;
@@ -447,8 +497,14 @@ test("collectDraftIssues mirrors live editor validation", () => {
   const draft = createInitialDraft(info);
   const boost = info.fields.find((field) => field.tag === "bass-enhancer-boost")!;
 
-  // Enabled with no rules -> advisory warning only.
+  // Imported per-level values present -> no "identical to base" warning.
   let issues = collectDraftIssues(info, draft);
+  assert.equal(issues.errors.length, 0);
+  assert.ok(!issues.warnings.some((warning) => warning.message.includes("尚未设置")));
+
+  // Without imported overrides and without rules -> advisory warning only.
+  draft.levelOverrides = {};
+  issues = collectDraftIssues(info, draft);
   assert.equal(issues.errors.length, 0);
   assert.ok(issues.warnings.some((warning) => warning.message.includes("尚未设置变换规则")));
 
@@ -553,12 +609,28 @@ test("generation with delta rules rewrites levels and keeps _7 equal to base", (
   assert.equal(valueAt("speaker_landscape_15", band47Left), "20");
   assert.equal(valueAt("speaker_landscape_1", boost), "144");
   assert.equal(valueAt("speaker_landscape_1", band47Left), "90");
-  // Unruled fields are inherited from base on every level.
+  // Unruled fields keep the values imported from the existing variants.
   const sib = info.fields.find(
     (field) => field.attr === "gain_right" && field.identifier === "47 Hz",
   )!;
-  assert.equal(valueAt("speaker_landscape_1", sib), "50");
-  assert.equal(valueAt("speaker_landscape_15", sib), "50");
+  assert.equal(valueAt("speaker_landscape_1", sib), "140");
+  assert.equal(valueAt("speaker_landscape_15", sib), "0");
+  // Imported center-level differences are preserved as well.
+  const harm = info.fields.find((field) => field.tag === "virtual-bass-harmgains")!;
+  const regEnable = info.fields.find((field) => field.tag === "regulator-enable")!;
+  assert.equal(valueAt("speaker_landscape_7", harm), "30,96,64,32,0,0,0,0,0");
+  assert.equal(valueAt("speaker_landscape_7", regEnable), "false");
+  // Fields without imported differences still follow the base value.
+  const angle = info.fields.find((field) => field.tag === "virtualizer-front-speaker-angle")!;
+  assert.equal(draft.levelOverrides[1]?.[angle.key], undefined);
+  assert.equal(valueAt("speaker_landscape_1", angle), "18");
+  assert.equal(valueAt("speaker_landscape_15", angle), "18");
+  // Fields absent in the original variants stay absent unless a rule is set.
+  const speakerDist = info.fields.find((field) => field.tag === "regulator-speaker-dist-enable")!;
+  const level6 = tunings.find((t) => getAttr(t, "name") === "speaker_landscape_6")!;
+  const level15 = tunings.find((t) => getAttr(t, "name") === "speaker_landscape_15")!;
+  assert.equal(resolveElementPath(level6, speakerDist.path), null);
+  assert.ok(resolveElementPath(level15, speakerDist.path));
 
   // Device ids follow the inferred template and single device_id convention.
   for (const level of LEVELS) {
@@ -653,12 +725,13 @@ test("generation reports rule/template/base errors and still round-trips XML", (
   assert.equal(serializeXml(parseXml(result.xml)), result.xml);
 });
 
-test("no rules generates fifteen copies of the base when enabled", () => {
+test("no rules generates fifteen copies of the base when enabled (no imported values)", () => {
   const { analysis, doc, drafts } = loadSample();
   const info = analysis.infoMap.speaker_landscape;
   const draft = drafts.speaker_landscape;
   const boost = info.fields.find((field) => field.tag === "bass-enhancer-boost")!;
   draft.baseValues[boost.key] = "90";
+  draft.levelOverrides = {};
 
   const result = generateDaxDocument(doc, drafts, analysis.infoMap, analysis.eol);
   assert.equal(result.errors.length, 0);
@@ -673,6 +746,175 @@ test("no rules generates fifteen copies of the base when enabled", () => {
     assert.ok(data);
     assert.equal(getAttr(resolveElementPath(tuning, boost.path)!, boost.attr), "90");
   }
+});
+
+test("importing a file loads existing _1.._15 values into the draft and evaluation", () => {
+  const { analysis } = loadSample();
+  const info = analysis.infoMap.speaker_landscape;
+  const draft = createInitialDraft(info);
+  const gainLeft47 = info.fields.find(
+    (field) => field.tag === "band_optimizer" && field.attr === "gain_left" && field.identifier === "47 Hz",
+  )!;
+  const gainRight47 = info.fields.find(
+    (field) => field.tag === "band_optimizer" && field.attr === "gain_right" && field.identifier === "47 Hz",
+  )!;
+  const gainRight469 = info.fields.find(
+    (field) => field.tag === "band_optimizer" && field.attr === "gain_right" && field.identifier === "469 Hz",
+  )!;
+  const harm = info.fields.find((field) => field.tag === "virtual-bass-harmgains")!;
+  const regEnable = info.fields.find((field) => field.tag === "regulator-enable")!;
+  const angle = info.fields.find((field) => field.tag === "virtualizer-front-speaker-angle")!;
+
+  // Analysis captures the differences from all 15 imported variants.
+  assert.equal(info.variantValues[1]?.[gainLeft47.key], "140");
+  assert.equal(info.variantValues[15]?.[gainLeft47.key], "0");
+  assert.equal(info.variantValues[7]?.[harm.key], "30,96,64,32,0,0,0,0,0");
+  assert.equal(info.variantValues[7]?.[regEnable.key], "false");
+  assert.equal(info.variantValues[7]?.[angle.key], undefined);
+  assert.equal(info.variantMissingFields[6]?.length, 5);
+  assert.equal(draft.levelOverrides[1]?.[gainLeft47.key], "140");
+  assert.equal(draft.levelOverrides[15]?.[gainRight47.key], "0");
+
+  // Evaluation shows imported per-level values when no rule is set.
+  const evaluation = evaluateFields(info.fields, draft.baseValues, draft.ruleInputs, draft.levelOverrides);
+  assert.equal(evaluation.levels[1].values[gainLeft47.key], "140");
+  assert.equal(evaluation.levels[15].values[gainLeft47.key], "0");
+  assert.equal(evaluation.levels[7].values[gainRight469.key], "-70");
+  assert.equal(evaluation.levels[7].values[harm.key], "30,96,64,32,0,0,0,0,0");
+  assert.equal(evaluation.levels[7].values[regEnable.key], "false");
+  assert.equal(evaluation.levels[7].values[angle.key], "18");
+  assert.equal(evaluation.levels[7].values[gainRight47.key], "50");
+  // L7 equals the base value (50), so only the other 14 levels are imported overrides.
+  assert.equal(evaluation.byField[gainLeft47.key].importedLevels.length, 14);
+  assert.ok(!evaluation.byField[gainLeft47.key].importedLevels.includes(7));
+  assert.deepEqual(evaluation.byField[angle.key].importedLevels, []);
+  // Center-level differences caused by imported data are tracked separately from functions.
+  assert.equal(evaluation.centerOverriddenKeys.length, 0);
+  assert.equal(evaluation.centerImportedKeys.length, 5);
+  assert.ok(evaluation.centerImportedKeys.includes(harm.key));
+  assert.ok(evaluation.centerImportedKeys.includes(regEnable.key));
+  assert.ok(!evaluation.centerImportedKeys.includes(angle.key));
+  assert.ok(!evaluation.centerImportedKeys.includes(gainLeft47.key));
+});
+
+test("saving without rules preserves imported _1.._15 values and variant structure", () => {
+  const { analysis, doc, drafts } = loadSample();
+  const info = analysis.infoMap.speaker_landscape;
+  const draft = drafts.speaker_landscape;
+  const gainLeft47 = info.fields.find(
+    (field) => field.tag === "band_optimizer" && field.attr === "gain_left" && field.identifier === "47 Hz",
+  )!;
+  const harm = info.fields.find((field) => field.tag === "virtual-bass-harmgains")!;
+  const regEnable = info.fields.find((field) => field.tag === "regulator-enable")!;
+  const speakerDist = info.fields.find((field) => field.tag === "regulator-speaker-dist-enable")!;
+
+  // No rules at all, generation enabled -> previously edited values must survive.
+  const result = generateDaxDocument(doc, drafts, analysis.infoMap, analysis.eol);
+  assert.equal(result.errors.length, 0, JSON.stringify(result.errors));
+  assert.ok(!result.warnings.some((warning) => warning.message.includes("尚未设置")));
+
+  const outDoc = parseXml(result.xml);
+  const tunings = elementChildren(findRootElement(outDoc)!, "tuning");
+  const tuning = (name: string) =>
+    tunings.find((t) => getAttr(t, "name") === name)!;
+  const valueAt = (name: string, field: (typeof info.fields)[number]) =>
+    getAttr(resolveElementPath(tuning(name), field.path)!, field.attr);
+
+  assert.equal(valueAt("speaker_landscape_1", gainLeft47), "140");
+  assert.equal(valueAt("speaker_landscape_7", gainLeft47), "50");
+  assert.equal(valueAt("speaker_landscape_15", gainLeft47), "0");
+  assert.equal(valueAt("speaker_landscape_7", harm), "30,96,64,32,0,0,0,0,0");
+  assert.equal(valueAt("speaker_landscape_7", regEnable), "false");
+  // Missing fields stay missing in levels 6..14 (unless a rule is set).
+  assert.equal(resolveElementPath(tuning("speaker_landscape_6"), speakerDist.path), null);
+  assert.equal(resolveElementPath(tuning("speaker_landscape_14"), speakerDist.path), null);
+  // Levels that had these fields in the original file keep them.
+  assert.ok(resolveElementPath(tuning("speaker_landscape_1"), speakerDist.path));
+  assert.ok(resolveElementPath(tuning("speaker_landscape_5"), speakerDist.path));
+  assert.ok(resolveElementPath(tuning("speaker_landscape_15"), speakerDist.path));
+});
+
+test("rule overrides imported values and clearing the rule restores them", () => {
+  const { analysis, doc, drafts } = loadSample();
+  const info = analysis.infoMap.speaker_landscape;
+  const draft = drafts.speaker_landscape;
+  const gainLeft47 = info.fields.find(
+    (field) => field.tag === "band_optimizer" && field.attr === "gain_left" && field.identifier === "47 Hz",
+  )!;
+  const gainRight47 = info.fields.find(
+    (field) => field.tag === "band_optimizer" && field.attr === "gain_right" && field.identifier === "47 Hz",
+  )!;
+  const speakerDist = info.fields.find((field) => field.tag === "regulator-speaker-dist-enable")!;
+
+  draft.ruleInputs[gainLeft47.key] = "-5";
+  draft.ruleInputs[speakerDist.key] = "base";
+  const evaluation = evaluateFields(info.fields, draft.baseValues, draft.ruleInputs, draft.levelOverrides);
+  // Rule wins over imported values for the ruled field.
+  assert.equal(evaluation.levels[1].values[gainLeft47.key], "80");
+  assert.equal(evaluation.levels[15].values[gainLeft47.key], "10");
+  assert.deepEqual(evaluation.byField[gainLeft47.key].importedLevels, []);
+  // Other fields keep their imported values.
+  assert.equal(evaluation.levels[1].values[gainRight47.key], "140");
+  assert.equal(evaluation.levels[15].values[gainRight47.key], "0");
+
+  const result = generateDaxDocument(doc, drafts, analysis.infoMap, analysis.eol);
+  assert.equal(result.errors.length, 0, JSON.stringify(result.errors));
+  const outDoc = parseXml(result.xml);
+  const tunings = elementChildren(findRootElement(outDoc)!, "tuning");
+  const tuning = (name: string) => tunings.find((t) => getAttr(t, "name") === name)!;
+  const valueAt = (name: string, field: (typeof info.fields)[number]) =>
+    getAttr(resolveElementPath(tuning(name), field.path)!, field.attr);
+
+  assert.equal(valueAt("speaker_landscape_1", gainLeft47), "80");
+  assert.equal(valueAt("speaker_landscape_15", gainLeft47), "10");
+  assert.equal(valueAt("speaker_landscape_1", gainRight47), "140");
+  // A ruled field that was missing in levels 6..14 is now written there.
+  assert.equal(valueAt("speaker_landscape_6", speakerDist), "true");
+
+  // Clearing the rule brings the imported values back (and the field missing in 6..14).
+  delete draft.ruleInputs[gainLeft47.key];
+  delete draft.ruleInputs[speakerDist.key];
+  const restored = evaluateFields(info.fields, draft.baseValues, draft.ruleInputs, draft.levelOverrides);
+  assert.equal(restored.levels[1].values[gainLeft47.key], "140");
+  assert.equal(restored.levels[15].values[gainLeft47.key], "0");
+});
+
+test("clearing imported overrides makes unruled levels follow the base value", () => {
+  const { analysis, doc, drafts } = loadSample();
+  const info = analysis.infoMap.speaker_landscape;
+  const draft = drafts.speaker_landscape;
+  const gainLeft47 = info.fields.find(
+    (field) => field.tag === "band_optimizer" && field.attr === "gain_left" && field.identifier === "47 Hz",
+  )!;
+  const harm = info.fields.find((field) => field.tag === "virtual-bass-harmgains")!;
+
+  // Simulate clearImportedValues for these two fields.
+  for (const level of LEVELS) {
+    delete draft.levelOverrides[level]?.[gainLeft47.key];
+    delete draft.levelOverrides[level]?.[harm.key];
+  }
+  draft.baseValues[gainLeft47.key] = "55";
+
+  const evaluation = evaluateFields(info.fields, draft.baseValues, draft.ruleInputs, draft.levelOverrides);
+  for (const level of LEVELS) {
+    assert.equal(evaluation.levels[level].values[gainLeft47.key], "55");
+    assert.equal(evaluation.levels[level].values[harm.key], "32,96,64,32,0,0,0,0,0");
+  }
+  assert.deepEqual(evaluation.byField[gainLeft47.key].importedLevels, []);
+  assert.equal(evaluation.centerImportedKeys.includes(harm.key), false);
+
+  const result = generateDaxDocument(doc, drafts, analysis.infoMap, analysis.eol);
+  assert.equal(result.errors.length, 0, JSON.stringify(result.errors));
+  const outDoc = parseXml(result.xml);
+  const tuning = elementChildren(findRootElement(outDoc)!, "tuning").find(
+    (t) => getAttr(t, "name") === "speaker_landscape_15",
+  )!;
+  assert.equal(getAttr(resolveElementPath(tuning, gainLeft47.path)!, gainLeft47.attr), "55");
+  // Other fields still keep their imported overrides.
+  const gainRight47 = info.fields.find(
+    (field) => field.tag === "band_optimizer" && field.attr === "gain_right" && field.identifier === "47 Hz",
+  )!;
+  assert.equal(getAttr(resolveElementPath(tuning, gainRight47.path)!, gainRight47.attr), "0");
 });
 
 test("each base tuning can own an independent generated series", () => {
@@ -709,6 +951,24 @@ test("batch scopes resolve predictable field sets", () => {
   const selected = [info.fields[0].key, info.fields[3].key];
   assert.equal(resolveBatchScope("selected", info.fields, selected).length, 2);
   assert.equal(resolveBatchScope("numeric", info.fields, []).length > 40, true);
+});
+
+test("draft clone and dirty snapshot include imported level overrides", () => {
+  const { analysis } = loadSample();
+  const info = analysis.infoMap.speaker_landscape;
+  const draft = createInitialDraft(info);
+  const copy = cloneDraft(draft);
+  assert.deepEqual(copy, draft);
+
+  const before = stableDraftsSnapshot({ speaker_landscape: draft });
+  const gainLeft47 = info.fields.find(
+    (field) => field.tag === "band_optimizer" && field.attr === "gain_left" && field.identifier === "47 Hz",
+  )!;
+  delete copy.levelOverrides[1][gainLeft47.key];
+  // cloneDraft must be a deep copy: the original draft is untouched.
+  assert.equal(draft.levelOverrides[1][gainLeft47.key], "140");
+  const after = stableDraftsSnapshot({ speaker_landscape: copy });
+  assert.notEqual(before, after);
 });
 
 test("cloning preserves the original document", () => {

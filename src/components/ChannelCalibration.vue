@@ -32,7 +32,7 @@ import {
   isMajorFrequencyTick,
   logFrequencyPosition,
 } from "../core/chart";
-import { isMicrophoneSupported, measureChannel } from "../services/audioMeasure";
+import { isMicrophoneSupported, measureChannel, measureStereo } from "../services/audioMeasure";
 import { showToast } from "../composables/toast";
 import Icon from "./Icon.vue";
 
@@ -80,6 +80,23 @@ const MODE_OPTIONS: { id: FitMode; label: string; short: string; hint: string }[
   },
 ];
 
+type MeasureMode = "sequential" | "stereo";
+
+const MEASURE_MODE_OPTIONS: { id: MeasureMode; label: string; short: string; hint: string }[] = [
+  {
+    id: "sequential",
+    label: "单麦顺序模式",
+    short: "左 / 右声道依次播放测量",
+    hint: "用一只麦克风依次播放并测量左、右声道（原有方式）。切换测量模式会清除已有测量结果。",
+  },
+  {
+    id: "stereo",
+    label: "双声道模式",
+    short: "立体声输入 · 双麦克风同时对比",
+    hint: "左右扬声器同时播放独立粉红噪声，麦克风输入的左、右声道分别作为左、右扬声器的实测响应；可使用左右拾音分别对准左右扬声器的立体声麦克风，或两支麦克风分别指向左右扬声器。切换测量模式会清除已有测量结果。",
+  },
+];
+
 const measurements = reactive<Record<ChannelId, MeasuredChannelData | null>>({
   left: null,
   right: null,
@@ -88,7 +105,13 @@ const channelState = reactive<Record<ChannelId, { measuring: boolean; progress: 
   left: { measuring: false, progress: 0, error: "" },
   right: { measuring: false, progress: 0, error: "" },
 });
+const stereoState = reactive({ measuring: false, progress: 0, error: "" });
+const measureMode = ref<MeasureMode>("sequential");
 const activeChannel = ref<ChannelId | null>(null);
+const isMeasuring = computed(() => activeChannel.value !== null || stereoState.measuring);
+const measureModeOption = computed(
+  () => MEASURE_MODE_OPTIONS.find((option) => option.id === measureMode.value) ?? MEASURE_MODE_OPTIONS[0],
+);
 const fitMode = ref<FitMode>("average");
 const multiplierText = ref(String(DEFAULT_APPLY_MULTIPLIER));
 const applied = ref(false);
@@ -249,7 +272,7 @@ watch(suggestionSignature, () => {
 });
 
 const canApply = computed(
-  () => bothMeasured.value && !applied.value && !activeChannel.value && changedKeys.value.length > 0,
+  () => bothMeasured.value && !applied.value && !isMeasuring.value && changedKeys.value.length > 0,
 );
 const applyLabel = computed(() => {
   if (applied.value) return "已应用建议";
@@ -278,6 +301,8 @@ function weakSignal(channel: ChannelId): boolean {
   return Boolean(data && data.referenceLevel < -80);
 }
 
+const stereoWeak = computed(() => weakSignal("left") || weakSignal("right"));
+
 function onMultiplierInput(event: Event): void {
   multiplierText.value = (event.target as HTMLInputElement).value;
 }
@@ -287,7 +312,7 @@ function onMultiplierBlur(): void {
 }
 
 async function runMeasurement(channel: ChannelId): Promise<void> {
-  if (activeChannel.value) return;
+  if (isMeasuring.value) return;
   activeChannel.value = channel;
   channelState[channel] = { measuring: true, progress: 0, error: "" };
   const controller = new AbortController();
@@ -326,20 +351,83 @@ async function runMeasurement(channel: ChannelId): Promise<void> {
   }
 }
 
+async function runStereoMeasurement(): Promise<void> {
+  if (isMeasuring.value) return;
+  stereoState.measuring = true;
+  stereoState.progress = 0;
+  stereoState.error = "";
+  const controller = new AbortController();
+  abortController = controller;
+  try {
+    const result = await measureStereo({
+      signal: controller.signal,
+      onProgress: (ratio) => {
+        stereoState.progress = ratio;
+      },
+    });
+    measurements.left = result.left;
+    measurements.right = result.right;
+    channelState.left = { measuring: false, progress: 0, error: "" };
+    channelState.right = { measuring: false, progress: 0, error: "" };
+    stereoState.measuring = false;
+    stereoState.progress = 0;
+    if (result.left.referenceLevel < -80 || result.right.referenceLevel < -80) {
+      showToast("双声道输入信号偏弱，请调高音量或检查麦克风位置后重新测量", "warning", 5200);
+    } else {
+      showToast("双声道测量完成", "success");
+    }
+  } catch (error) {
+    const aborted =
+      controller.signal.aborted || (error instanceof DOMException && error.name === "AbortError");
+    if (aborted) {
+      stereoState.measuring = false;
+      stereoState.progress = 0;
+    } else {
+      const message = error instanceof Error ? error.message : String(error);
+      stereoState.measuring = false;
+      stereoState.progress = 0;
+      stereoState.error = message;
+      showToast(`双声道测量失败：${message}`, "error", 6400);
+    }
+  } finally {
+    if (abortController === controller) abortController = null;
+  }
+}
+
 function stopMeasurement(): void {
   abortController?.abort();
 }
 
 function clearChannel(channel: ChannelId): void {
-  if (activeChannel.value) return;
+  if (isMeasuring.value) return;
   measurements[channel] = null;
   channelState[channel] = { measuring: false, progress: 0, error: "" };
 }
 
 function clearAll(): void {
-  if (activeChannel.value) return;
+  if (isMeasuring.value) return;
   clearChannel("left");
   clearChannel("right");
+  stereoState.progress = 0;
+  stereoState.error = "";
+}
+
+function resetMeasurements(): void {
+  measurements.left = null;
+  measurements.right = null;
+  channelState.left = { measuring: false, progress: 0, error: "" };
+  channelState.right = { measuring: false, progress: 0, error: "" };
+  stereoState.measuring = false;
+  stereoState.progress = 0;
+  stereoState.error = "";
+  applied.value = false;
+  appliedBaseValues.value = null;
+}
+
+function setMeasureMode(mode: MeasureMode): void {
+  if (mode === measureMode.value || isMeasuring.value) return;
+  measureMode.value = mode;
+  resetMeasurements();
 }
 
 function applySuggestions(): void {
@@ -450,12 +538,7 @@ watch(
   () => {
     abortController?.abort();
     activeChannel.value = null;
-    measurements.left = null;
-    measurements.right = null;
-    channelState.left = { measuring: false, progress: 0, error: "" };
-    channelState.right = { measuring: false, progress: 0, error: "" };
-    applied.value = false;
-    appliedBaseValues.value = null;
+    resetMeasurements();
   },
 );
 
@@ -472,7 +555,7 @@ onBeforeUnmount(() => {
         <div>
           <h2>声道校准 · 实测拟合</h2>
           <p>
-            分别只让左 / 右声道播放粉红噪声并用麦克风录音，比较 20 频段实测响应，自动给出
+            分别或通过双声道输入同时测量左 / 右扬声器的频响，比较 20 频段实测响应，自动给出
             <code>audio-optimizer-bands</code> 基准增益的调整建议。
           </p>
         </div>
@@ -486,7 +569,7 @@ onBeforeUnmount(() => {
           v-if="measurements.left || measurements.right"
           type="button"
           class="text-btn"
-          :disabled="Boolean(activeChannel)"
+          :disabled="isMeasuring"
           @click="clearAll"
         >
           清除测量
@@ -502,7 +585,28 @@ onBeforeUnmount(() => {
       </span>
     </div>
 
-    <div class="channel-grid">
+    <div class="measure-mode-bar">
+      <div class="measure-mode-group" role="radiogroup" aria-label="测量模式">
+        <button
+          v-for="option in MEASURE_MODE_OPTIONS"
+          :key="option.id"
+          type="button"
+          role="radio"
+          class="measure-mode-btn"
+          :class="{ active: measureMode === option.id }"
+          :aria-checked="measureMode === option.id"
+          :disabled="isMeasuring"
+          :title="option.hint"
+          @click="setMeasureMode(option.id)"
+        >
+          <strong>{{ option.label }}</strong>
+          <span>{{ option.short }}</span>
+        </button>
+      </div>
+      <p class="measure-mode-hint">{{ measureModeOption.hint }}</p>
+    </div>
+
+    <div v-if="measureMode === 'sequential'" class="channel-grid">
       <section
         v-for="channel in CHANNELS"
         :key="channel.id"
@@ -568,7 +672,7 @@ onBeforeUnmount(() => {
             v-else
             type="button"
             class="primary-button"
-            :disabled="!MIC_SUPPORTED || Boolean(activeChannel)"
+            :disabled="!MIC_SUPPORTED || isMeasuring"
             @click="runMeasurement(channel.id)"
           >
             <Icon name="wave" :size="15" />
@@ -578,7 +682,7 @@ onBeforeUnmount(() => {
             v-if="channelMeasured(channel.id) && !channelState[channel.id].measuring"
             type="button"
             class="text-btn"
-            :disabled="Boolean(activeChannel)"
+            :disabled="isMeasuring"
             @click="clearChannel(channel.id)"
           >
             清除
@@ -587,11 +691,100 @@ onBeforeUnmount(() => {
       </section>
     </div>
 
+    <section
+      v-else
+      class="channel-card stereo-card"
+      :class="{ measuring: stereoState.measuring, measured: bothMeasured }"
+    >
+      <div class="cc-head">
+        <span class="cc-badge"><Icon name="mic" :size="16" /></span>
+        <div class="cc-title">
+          <strong>双声道输入测量</strong>
+          <span>STEREO INPUT · 左右扬声器同时发声</span>
+        </div>
+        <span
+          class="cc-state"
+          :class="{
+            done: bothMeasured && !stereoWeak,
+            active: stereoState.measuring,
+            weak: bothMeasured && stereoWeak,
+          }"
+        >
+          {{
+            stereoState.measuring
+              ? `测量中 ${Math.round(stereoState.progress * 100)}%`
+              : bothMeasured
+                ? stereoWeak
+                  ? "信号偏弱"
+                  : "已测量"
+                : "未测量"
+          }}
+        </span>
+      </div>
+
+      <p class="cc-desc">
+        左右扬声器同时播放约 3 秒独立粉红噪声（20 Hz–20 kHz），麦克风输入的左、右声道分别作为左、右扬声器的实测响应。
+        适用于左右拾音分别对准左右扬声器的立体声麦克风，或两支麦克风分别指向左右扬声器。
+      </p>
+
+      <div v-if="stereoState.measuring" class="cc-progress" aria-hidden="true">
+        <span :style="{ width: `${Math.round(stereoState.progress * 100)}%` }"></span>
+      </div>
+
+      <div v-if="measurements.left && measurements.right" class="cc-result">
+        <span>左输入参考电平 300–4 kHz</span>
+        <strong>{{ formatReferenceLevel(measurements.left.referenceLevel) }}</strong>
+        <span>右输入参考电平 300–4 kHz</span>
+        <strong>{{ formatReferenceLevel(measurements.right.referenceLevel) }}</strong>
+        <em v-if="stereoWeak">至少一路信号较弱，请调高音量</em>
+      </div>
+
+      <p v-if="stereoState.error" class="cc-error">
+        <Icon name="alert" :size="12" />
+        <span>{{ stereoState.error }}</span>
+      </p>
+
+      <div class="cc-actions">
+        <button
+          v-if="stereoState.measuring"
+          type="button"
+          class="ghost-button"
+          @click="stopMeasurement"
+        >
+          <Icon name="x" :size="15" />
+          停止测量
+        </button>
+        <button
+          v-else
+          type="button"
+          class="primary-button"
+          :disabled="!MIC_SUPPORTED || isMeasuring"
+          @click="runStereoMeasurement"
+        >
+          <Icon name="wave" :size="15" />
+          {{ bothMeasured ? "重新测量双声道" : "播放并测量双声道" }}
+        </button>
+        <button
+          v-if="bothMeasured && !stereoState.measuring"
+          type="button"
+          class="text-btn"
+          :disabled="isMeasuring"
+          @click="clearAll"
+        >
+          清除
+        </button>
+      </div>
+    </section>
+
     <div class="cal-tips">
       <span><Icon name="info" :size="13" /></span>
-      <p>
+      <p v-if="measureMode === 'sequential'">
         测量提示：把系统音量固定在常用参考档（例如对应 L7 / L10 的音量）并保持不动；测试期间不要移动麦克风；
         两个声道分别测量，关闭其他应用的声音。页面会请求关闭回声消除/降噪/自动增益的原始麦克风输入。
+      </p>
+      <p v-else>
+        双声道测量提示：左右输入通道的灵敏度与频响差异会直接计入对比结果，建议使用同一型号麦克风并保持相同增益与距离；
+        测量时把系统音量固定在常用参考档，不要移动麦克风，关闭其他应用声音。页面会请求关闭回声消除/降噪/自动增益的原始输入。
       </p>
     </div>
 
@@ -612,7 +805,12 @@ onBeforeUnmount(() => {
       <div v-if="!measurements.left && !measurements.right" class="chart-empty">
         <span class="empty-icon"><Icon name="wave" :size="24" /></span>
         <strong>还没有测量数据</strong>
-        <p>点击上方「播放并测量左声道」和「播放并测量右声道」，完成后这里会显示左右频响曲线对比。</p>
+        <p v-if="measureMode === 'sequential'">
+          点击上方「播放并测量左声道」和「播放并测量右声道」，完成后这里会显示左右频响曲线对比。
+        </p>
+        <p v-else>
+          点击上方「播放并测量双声道」，完成后这里会显示麦克风左、右输入通道的频响曲线对比。
+        </p>
       </div>
       <div v-else class="chart-scroll">
         <svg
@@ -1111,6 +1309,88 @@ onBeforeUnmount(() => {
   margin-top: 2px;
 }
 
+/* Measurement input mode */
+.measure-mode-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+}
+
+.measure-mode-group {
+  display: inline-flex;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: rgba(0, 0, 0, 0.18);
+}
+
+.measure-mode-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  padding: 5px 10px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background 0.15s ease,
+    border-color 0.15s ease,
+    color 0.15s ease;
+}
+
+.measure-mode-btn strong {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.measure-mode-btn span {
+  font-size: 9px;
+  line-height: 1.35;
+  color: var(--text-faint);
+}
+
+.measure-mode-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+.measure-mode-btn.active {
+  background: rgba(90, 209, 230, 0.09);
+  border-color: rgba(90, 209, 230, 0.34);
+  box-shadow: 0 0 0 2px rgba(90, 209, 230, 0.06);
+}
+
+.measure-mode-btn.active strong {
+  color: var(--text);
+}
+
+.measure-mode-btn.active span {
+  color: var(--text-muted);
+}
+
+.measure-mode-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.measure-mode-hint {
+  flex: 1 1 260px;
+  margin: 0;
+  font-size: 10.5px;
+  line-height: 1.55;
+  color: var(--text-muted);
+}
+
 /* Channel cards */
 .channel-grid {
   display: grid;
@@ -1139,6 +1419,21 @@ onBeforeUnmount(() => {
 .channel-card.right.measuring {
   border-color: rgba(245, 184, 92, 0.45);
   box-shadow: 0 0 0 3px rgba(245, 184, 92, 0.08);
+}
+
+.channel-card.stereo-card {
+  border-color: rgba(90, 209, 230, 0.22);
+}
+
+.channel-card.stereo-card.measuring {
+  border-color: rgba(90, 209, 230, 0.45);
+  box-shadow: 0 0 0 3px rgba(90, 209, 230, 0.08);
+}
+
+.channel-card.stereo-card .cc-badge {
+  color: #5ad1e6;
+  background: rgba(90, 209, 230, 0.08);
+  border: 1px solid rgba(90, 209, 230, 0.18);
 }
 
 .cc-head {

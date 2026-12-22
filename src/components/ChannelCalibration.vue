@@ -616,6 +616,7 @@ onBeforeUnmount(() => {
       </div>
       <div v-else class="chart-scroll">
         <svg
+          xmlns="http://www.w3.org/2000/svg"
           class="chart-svg"
           :viewBox="`0 0 ${VIEW_W} ${VIEW_H}`"
           role="img"

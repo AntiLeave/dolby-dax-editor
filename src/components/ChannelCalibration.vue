@@ -536,7 +536,7 @@ onBeforeUnmount(() => {
         </div>
 
         <p class="cc-desc">
-          播放约 3 秒粉红噪声（20 Hz–20 kHz），另一声道保持静音；用麦克风采集该通道的实际频响。
+          播放约 3 秒粉红噪声（20 Hz–20 kHz），另一声道保持静音；用麦克风采集该通道的实际频响并按粉红噪声斜率补偿。
         </p>
 
         <div v-if="channelState[channel.id].measuring" class="cc-progress" aria-hidden="true">
@@ -600,7 +600,7 @@ onBeforeUnmount(() => {
       <div class="chart-head">
         <div>
           <h3>实测频率响应</h3>
-          <p>对数频率轴 20 Hz – 20 kHz · 纵轴为相对中频的 dB（统一参考偏移，保留左右电平差）· 阴影为拟合范围外</p>
+          <p>对数频率轴 20 Hz – 20 kHz · 纵轴为相对中频的 dB（粉红噪声已补偿，理想平直为 0 dB）· 阴影为拟合范围外</p>
         </div>
         <div class="chart-legend">
           <span class="lg"><i class="sample left"></i>左声道</span>

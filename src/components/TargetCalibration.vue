@@ -532,7 +532,7 @@ onBeforeUnmount(() => {
         </span>
       </div>
       <p class="rc-desc">
-        左右声道同时播放约 3 秒粉红噪声（20 Hz–20 kHz），麦克风采集整体频响；结果以 1 kHz（1031 Hz）为
+        左右声道同时播放约 3 秒粉红噪声（20 Hz–20 kHz），麦克风采集整体频响；结果按粉红噪声能量补偿后以 1 kHz（1031 Hz）为
         0 dB 参考，用于与目标曲线比较。
       </p>
       <div v-if="measuring" class="cc-progress" aria-hidden="true">
@@ -680,7 +680,7 @@ onBeforeUnmount(() => {
       <div class="chart-head">
         <div>
           <h3>实测 vs 目标曲线</h3>
-          <p>对数频率轴 20 Hz – 20 kHz · 纵轴为相对 1 kHz 的 dB · 阴影为拟合范围外</p>
+          <p>对数频率轴 20 Hz – 20 kHz · 纵轴为相对 1 kHz 的 dB（粉红噪声已补偿）· 阴影为拟合范围外</p>
         </div>
         <div class="chart-legend">
           <span class="lg"><i class="sample measured"></i>实测</span>

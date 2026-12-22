@@ -9,7 +9,7 @@ import {
  * output channel and averages microphone FFT frames into a frequency response.
  */
 
-const FFT_SIZE = 16384;
+const FFT_SIZE = 32768;
 const SETTLE_MS = 420;
 const DURATION_MS = 3000;
 const FRAME_INTERVAL_MS = 70;

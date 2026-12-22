@@ -54,6 +54,7 @@ import {
   TARGET_CURVES,
   applyCalibrationPlan,
   applyTargetPlan,
+  averagePowerAtFrequency,
   buildLogSpectrum,
   buildMeasuredChannelData,
   buildSuggestions,
@@ -415,18 +416,39 @@ test("frequency chart uses a log frequency axis and nice dB ticks", () => {
   assert.equal(formatDbValue(null), "—");
 });
 
+test("pink-noise compensation makes an ideal pink playback response flat", () => {
+  const sampleRate = 48000;
+  const fftSize = 16384;
+  const binCount = fftSize / 2;
+  const pink = Array.from({ length: binCount }, (_, bin) => {
+    const frequency = (bin * sampleRate) / fftSize;
+    return frequency > 0 ? -40 - 10 * Math.log10(frequency / 1031) : -160;
+  });
+
+  // Raw mean PSD keeps the 3 dB/octave pink tilt (≈ +13.4 dB at 47 Hz).
+  const raw47 = averagePowerAtFrequency(pink, 47, sampleRate, fftSize);
+  const raw1031 = averagePowerAtFrequency(pink, 1031, sampleRate, fftSize);
+  assert.ok(Math.abs(raw47 - raw1031 - 13.4) < 0.6);
+
+  // Pink compensation flattens an ideal system across all bands and spectrum points.
+  const bands = extractBandLevels(pink, sampleRate, fftSize);
+  assert.equal(bands.length, 20);
+  assert.ok(bands.every((value) => Math.abs(value + 40) < 0.6), JSON.stringify(bands));
+  const spectrum = buildLogSpectrum(pink, sampleRate, fftSize, 110);
+  assert.ok(spectrum.every((point) => Math.abs(point.db + 40) < 0.8));
+  const data = buildMeasuredChannelData(pink, sampleRate, fftSize);
+  assert.ok(Math.abs(data.referenceLevel + 40) < 0.6);
+});
+
 test("measurement helpers extract 20-band levels and log spectrum from FFT bins", () => {
   const sampleRate = 48000;
   const fftSize = 16384;
   const binCount = fftSize / 2;
-  const flat = new Array<number>(binCount).fill(-40);
-  const flatBands = extractBandLevels(flat, sampleRate, fftSize);
-  assert.equal(flatBands.length, 20);
-  assert.ok(flatBands.every((value) => Math.abs(value - -40) < 0.01));
-
-  const shaped = flat.map((_, bin) => {
+  // Pink-noise playback with a +30 dB feature around 1 kHz and -50 dB elsewhere.
+  const shaped = Array.from({ length: binCount }, (_, bin) => {
     const frequency = (bin * sampleRate) / fftSize;
-    return frequency >= 900 && frequency <= 1200 ? -10 : -90;
+    const pink = frequency > 0 ? -40 - 10 * Math.log10(frequency / 1031) : -160;
+    return frequency >= 900 && frequency <= 1200 ? pink + 30 : pink - 50;
   });
   const bandLevels = extractBandLevels(shaped, sampleRate, fftSize);
   const index1031 = CALIBRATION_FREQUENCIES.indexOf(1031);

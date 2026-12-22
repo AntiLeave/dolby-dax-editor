@@ -207,7 +207,34 @@ export function averagePowerAtFrequency(
   return dbFromPower(count > 0 ? sum / count : 0);
 }
 
-/** Extracts dB values at the 20 DAX band frequencies. */
+/**
+ * Pink-noise-compensated fractional-octave level around `frequency`.
+ *
+ * The calibration playback uses pink noise (equal power per octave), whose
+ * per-bin PSD falls 3 dB/octave. Averaging bin power in a fractional-octave
+ * window therefore still carries that tilt; adding +10·log10(f / 1 kHz)
+ * removes it so an ideal flat system reads as a flat line, matching the RTA
+ * (real-time analyzer) view used by audio measurement software.
+ */
+export function pinkCompensatedLevelAtFrequency(
+  dbBins: ArrayLike<number>,
+  frequency: number,
+  sampleRate: number,
+  fftSize: number,
+  bandwidthOctaves = 1 / 6,
+): number {
+  const average = averagePowerAtFrequency(
+    dbBins,
+    frequency,
+    sampleRate,
+    fftSize,
+    bandwidthOctaves,
+  );
+  if (!Number.isFinite(average) || average <= MIN_DB || !(frequency > 0)) return MIN_DB;
+  return average + 10 * Math.log10(frequency / CALIBRATION_ANCHOR_FREQUENCY);
+}
+
+/** Extracts pink-compensated dB values at the 20 DAX band frequencies. */
 export function extractBandLevels(
   dbBins: ArrayLike<number>,
   sampleRate: number,
@@ -215,11 +242,14 @@ export function extractBandLevels(
   frequencies: number[] = CALIBRATION_FREQUENCIES,
 ): number[] {
   return frequencies.map((frequency) =>
-    averagePowerAtFrequency(dbBins, frequency, sampleRate, fftSize),
+    pinkCompensatedLevelAtFrequency(dbBins, frequency, sampleRate, fftSize),
   );
 }
 
-/** Builds a smoothed log-spaced spectrum (20 Hz – 20 kHz) for charting. */
+/**
+ * Builds a smoothed, pink-compensated log-spaced spectrum (20 Hz – 20 kHz)
+ * for charting.
+ */
 export function buildLogSpectrum(
   dbBins: ArrayLike<number>,
   sampleRate: number,
@@ -235,7 +265,7 @@ export function buildLogSpectrum(
     const frequency = fMin * (fMax / fMin) ** ratio;
     out.push({
       frequency,
-      db: averagePowerAtFrequency(dbBins, frequency, sampleRate, fftSize),
+      db: pinkCompensatedLevelAtFrequency(dbBins, frequency, sampleRate, fftSize),
     });
   }
   return out;

@@ -1,7 +1,7 @@
 import {
   buildMeasuredChannelData,
-  type ChannelId,
   type MeasuredChannelData,
+  type MeasurementOutput,
 } from "../core/measurement";
 
 /**
@@ -69,10 +69,15 @@ function createPinkNoiseMono(ctx: AudioContext): Float32Array {
   return data;
 }
 
-function createStereoNoiseBuffer(ctx: AudioContext, channel: ChannelId): AudioBuffer {
+function createStereoNoiseBuffer(ctx: AudioContext, output: MeasurementOutput): AudioBuffer {
   const mono = createPinkNoiseMono(ctx);
   const buffer = ctx.createBuffer(2, mono.length, ctx.sampleRate);
-  buffer.getChannelData(channel === "left" ? 0 : 1).set(mono);
+  if (output === "both") {
+    buffer.getChannelData(0).set(mono);
+    buffer.getChannelData(1).set(mono);
+  } else {
+    buffer.getChannelData(output === "left" ? 0 : 1).set(mono);
+  }
   return buffer;
 }
 
@@ -95,11 +100,11 @@ function describeMicError(error: unknown): string {
 }
 
 /**
- * Plays pink noise through the selected channel only and captures the
- * microphone response for roughly 3 seconds.
+ * Plays pink noise through the selected channel (or both channels for overall
+ * calibration) and captures the microphone response for roughly 3 seconds.
  */
 export async function measureChannel(
-  channel: ChannelId,
+  output: MeasurementOutput,
   options: MeasureOptions = {},
 ): Promise<MeasuredChannelData> {
   if (!isMicrophoneSupported()) {
@@ -151,7 +156,7 @@ export async function measureChannel(
     mute.connect(ctx.destination);
 
     source = ctx.createBufferSource();
-    source.buffer = createStereoNoiseBuffer(ctx, channel);
+    source.buffer = createStereoNoiseBuffer(ctx, output);
     source.loop = true;
     playbackGain = ctx.createGain();
     const startTime = ctx.currentTime;

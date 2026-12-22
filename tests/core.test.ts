@@ -48,18 +48,24 @@ import {
 } from "../src/core/chart.ts";
 import {
   CALIBRATION_FREQUENCIES,
+  TARGET_CURVES,
   applyCalibrationPlan,
+  applyTargetPlan,
   buildLogSpectrum,
   buildMeasuredChannelData,
   buildSuggestions,
+  buildTargetSuggestions,
   commonReferenceOffset,
   extractBandLevels,
   formatSignedDb,
   formatSignedRaw,
   getCurrentBaseRaw,
+  interpolateLogTable,
   normalizeBands,
+  normalizeToAnchor,
   type CalibrationBand,
   type CalibrationSuggestion,
+  type TargetSuggestion,
 } from "../src/core/measurement.ts";
 import { cloneDraft, stableDraftsSnapshot } from "../src/core/snapshot.ts";
 import {
@@ -541,6 +547,108 @@ test("common reference offset keeps the L/R difference after normalisation", () 
   }
   assert.equal(commonReferenceOffset(null, null), 0);
   assert.equal(normalizeBands(null, 3), null);
+});
+
+test("overall target curve presets are 20 bands relative to 1 kHz", () => {
+  assert.equal(TARGET_CURVES.flat.bands.length, 20);
+  assert.ok(TARGET_CURVES.flat.bands.every((value) => value === 0));
+  assert.equal(TARGET_CURVES.harman.bands.length, 20);
+  const anchorIndex = CALIBRATION_FREQUENCIES.indexOf(1031);
+  assert.equal(anchorIndex, 7);
+  assert.equal(TARGET_CURVES.harman.bands[anchorIndex], 0);
+  // Harman-style: bass boost relative to 1 kHz, high frequencies gently rolled off.
+  assert.ok(TARGET_CURVES.harman.bands[0] > 0);
+  assert.ok(TARGET_CURVES.harman.bands[19] < 0);
+  assert.ok(TARGET_CURVES.harman.bands[0] > TARGET_CURVES.harman.bands[5]);
+  assert.ok(TARGET_CURVES.harman.bands[7] > TARGET_CURVES.harman.bands[12]);
+});
+
+test("normalizeToAnchor aligns the 1 kHz band to 0 dB and keeps spectral shape", () => {
+  const bands = CALIBRATION_FREQUENCIES.map((_, index) => -30 - index);
+  const spectrum = [
+    { frequency: 20, db: -40 },
+    { frequency: 1031, db: -37 },
+    { frequency: 20000, db: -50 },
+  ];
+  const result = normalizeToAnchor(bands, spectrum);
+  assert.equal(result.offset, -37);
+  assert.equal(result.bands![7], 0);
+  assert.equal(result.bands![0], 7);
+  assert.equal(result.spectrum[0].db, -3);
+  assert.equal(result.spectrum[1].db, 0);
+  assert.deepEqual(normalizeToAnchor(null, null), { bands: null, spectrum: [], offset: 0 });
+});
+
+test("interpolateLogTable interpolates linearly in log frequency and clamps ends", () => {
+  const out = interpolateLogTable([100, 1000], [0, 10], [50, 100, 316.227766, 1000, 5000]);
+  assert.ok(Math.abs(out[0] - 0) < 1e-9);
+  assert.ok(Math.abs(out[1] - 0) < 1e-9);
+  assert.ok(Math.abs(out[2] - 5) < 0.01);
+  assert.ok(Math.abs(out[3] - 10) < 1e-9);
+  assert.ok(Math.abs(out[4] - 10) < 1e-9);
+  assert.deepEqual(interpolateLogTable([], [], [100, 200]), [0, 0]);
+});
+
+test("target suggestions move the measured response toward the target with the multiplier", () => {
+  const target = new Array<number>(20).fill(0);
+  const measured = new Array<number>(20).fill(0).map((_, index) =>
+    index === 0 ? -4 : index === 19 ? 6 : 0,
+  );
+  // 47 Hz measured -4 dB, target 0 -> +4 dB, ×0.5 -> +32 raw.
+  const half = buildTargetSuggestions(measured, target, 0.5);
+  assert.equal(half[0].correctionDb, 4);
+  assert.equal(half[0].deltaRaw, 32);
+  // 19688 Hz measured +6 dB, target 0 -> -6 dB, ×0.5 -> -48 raw.
+  assert.equal(half[19].correctionDb, -6);
+  assert.equal(half[19].deltaRaw, -48);
+  assert.equal(half[7].deltaRaw, 0);
+
+  const full = buildTargetSuggestions(measured, target, 1);
+  assert.equal(full[0].deltaRaw, 64);
+  assert.equal(full[19].deltaRaw, -96);
+
+  // Custom target: +2 dB target at 47 Hz against -4 dB measured -> +6 dB.
+  const customTarget = target.map((_, index) => (index === 0 ? 2 : 0));
+  const custom = buildTargetSuggestions(measured, customTarget, 0.5);
+  assert.equal(custom[0].correctionDb, 6);
+  assert.equal(custom[0].deltaRaw, 48);
+});
+
+test("applyTargetPlan adds the same delta to both channels and preserves L/R balance", () => {
+  const { analysis } = loadSample();
+  const info = analysis.infoMap.speaker_landscape;
+  const group = info.groups.find((item) => item.id === "optimizer-bands")!;
+  const bands: CalibrationBand[] = group.bandRows.map((row) => ({
+    frequency: Number(row.frequency),
+    gainLeft: row.fields.gain_left,
+    gainRight: row.fields.gain_right,
+  }));
+  const draft = createInitialDraft(info);
+  // 47 Hz base: L=50, R=50 -> +32 => 82/82.
+  // 328 Hz base: L=40, R=20 -> -16 => 24/4 (L/R difference preserved).
+  const rows: TargetSuggestion[] = CALIBRATION_FREQUENCIES.map((frequency) => ({
+    frequency,
+    targetDb: 0,
+    measuredDb: 0,
+    correctionDb: 0,
+    deltaRaw: frequency === 47 ? 32 : frequency === 328 ? -16 : 0,
+  }));
+  const plan = applyTargetPlan(rows, bands, draft.baseValues);
+  const byFrequency = new Map(bands.map((band, index) => [band.frequency, { band, index }]));
+  const f47 = byFrequency.get(47)!;
+  const f328 = byFrequency.get(328)!;
+  const f141 = byFrequency.get(141)!;
+
+  assert.equal(plan.updates[f47.band.gainLeft.key], "82");
+  assert.equal(plan.updates[f47.band.gainRight.key], "82");
+  assert.equal(plan.newLeft[f328.index], 24);
+  assert.equal(plan.newRight[f328.index], 4);
+  assert.equal(plan.updates[f328.band.gainLeft.key], "24");
+  assert.equal(plan.updates[f328.band.gainRight.key], "4");
+  assert.equal(Object.keys(plan.updates).length, 4);
+  assert.equal(plan.newLeft[f141.index], 50);
+  assert.equal(plan.newRight[f141.index], 50);
+  assert.equal(plan.updates[f141.band.gainLeft.key], undefined);
 });
 
 test("numeric delta is centred on level 7", () => {

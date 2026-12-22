@@ -9,6 +9,7 @@ import Icon from "./components/Icon.vue";
 import LevelPreview from "./components/LevelPreview.vue";
 import RulePanel from "./components/RulePanel.vue";
 import Sidebar from "./components/Sidebar.vue";
+import TargetCalibration from "./components/TargetCalibration.vue";
 import ToastHost from "./components/ToastHost.vue";
 import XmlPreview from "./components/XmlPreview.vue";
 import { askConfirm } from "./composables/confirm";
@@ -28,12 +29,13 @@ import type { DocumentAnalysis, TuningDraft } from "./core/dax";
 import { parseXml, type XmlDocument } from "./core/xml";
 import { openXmlFile, saveXmlFile, supportsFileSystemAccess } from "./services/file";
 
-type TabId = "edit" | "curve" | "calibrate" | "levels" | "xml";
+type TabId = "edit" | "curve" | "calibrate" | "target" | "levels" | "xml";
 
 const TABS: { id: TabId; label: string; icon: string }[] = [
   { id: "edit", label: "基准编辑", icon: "sliders" },
   { id: "curve", label: "频率曲线", icon: "wave" },
   { id: "calibrate", label: "声道校准", icon: "mic" },
+  { id: "target", label: "频率校准", icon: "target" },
   { id: "levels", label: "级别总览", icon: "layers" },
   { id: "xml", label: "XML 输出", icon: "code" },
 ];
@@ -403,7 +405,7 @@ function applyCalibration(updates: Record<string, string>): void {
   touchDraft((draft) => {
     for (const [key, value] of entries) draft.baseValues[key] = value;
   });
-  showToast(`已应用声道校准建议：更新 ${entries.length} 个基准字段`, "success");
+  showToast(`已应用校准建议：更新 ${entries.length} 个基准字段`, "success");
 }
 
 function setSelection(keys: string[], selected: boolean): void {
@@ -689,6 +691,13 @@ onBeforeUnmount(() => {
 
           <ChannelCalibration
             v-show="activeTab === 'calibrate'"
+            :info="selectedInfo"
+            :draft="selectedDraft"
+            @apply="applyCalibration"
+          />
+
+          <TargetCalibration
+            v-show="activeTab === 'target'"
             :info="selectedInfo"
             :draft="selectedDraft"
             @apply="applyCalibration"

@@ -19,7 +19,14 @@ export const DEFAULT_APPLY_MULTIPLIER = 0.5;
 
 export type ChannelId = "left" | "right";
 
+/** Measurement output: one channel for stereo calibration, or both for overall tuning. */
+export type MeasurementOutput = ChannelId | "both";
+
 export type FitMode = "left-to-right" | "right-to-left" | "average";
+
+export type TargetCurveId = "flat" | "harman" | "custom";
+
+export const CALIBRATION_ANCHOR_FREQUENCY = 1031;
 
 export interface SpectrumPoint {
   frequency: number;
@@ -60,6 +67,43 @@ export interface AppliedCalibrationPlan {
   newLeft: number[];
   newRight: number[];
 }
+
+export interface TargetSuggestion {
+  frequency: number;
+  targetDb: number;
+  measuredDb: number;
+  /** targetDb - measuredDb (positive means the band needs a boost). */
+  correctionDb: number;
+  /** Correction after multiplier and rounding, in raw 1/16 dB units. */
+  deltaRaw: number;
+}
+
+export interface TargetCurvePreset {
+  id: "flat" | "harman";
+  label: string;
+  short: string;
+  description: string;
+  /** 20 target values in dB, relative to 1 kHz (1031 Hz band = 0 dB). */
+  bands: number[];
+}
+
+/** Built-in target curves for overall speaker calibration. */
+export const TARGET_CURVES: Record<"flat" | "harman", TargetCurvePreset> = {
+  flat: {
+    id: "flat",
+    label: "平直曲线",
+    short: "Flat",
+    description: "所有频段目标 0 dB，追求平直响应",
+    bands: CALIBRATION_FREQUENCIES.map(() => 0),
+  },
+  harman: {
+    id: "harman",
+    label: "哈曼曲线",
+    short: "Harman",
+    description: "低频抬升、中频平直、高频缓降（相对 1 kHz，Harman 风格）",
+    bands: [5, 4.5, 3.8, 3, 2.2, 1.4, 0.7, 0, -0.3, -0.8, -1.1, -1.5, -1.9, -2.3, -2.7, -3.1, -3.5, -4, -4.5, -5],
+  },
+};
 
 const MIN_DB = -160;
 const REFERENCE_F_MIN = 300;
@@ -218,6 +262,55 @@ export function normalizeSpectrum(
 }
 
 /**
+ * Normalizes a measured response to the 1 kHz anchor band (1031 Hz = 0 dB) so
+ * it can be compared against target curves defined relative to 1 kHz.
+ */
+export function normalizeToAnchor(
+  bands: number[] | null,
+  spectrum: SpectrumPoint[] | null,
+): { bands: number[] | null; spectrum: SpectrumPoint[]; offset: number } {
+  if (!bands) return { bands: null, spectrum: [], offset: 0 };
+  const anchorIndex = CALIBRATION_FREQUENCIES.indexOf(CALIBRATION_ANCHOR_FREQUENCY);
+  const anchor = bands[anchorIndex >= 0 ? anchorIndex : 0];
+  const offset = Number.isFinite(anchor) ? anchor : 0;
+  return {
+    bands: bands.map((value) => value - offset),
+    spectrum: spectrum ? spectrum.map((point) => ({ frequency: point.frequency, db: point.db - offset })) : [],
+    offset,
+  };
+}
+
+/**
+ * Piecewise-linear interpolation over a table (frequencies sorted ascending),
+ * linear in log-frequency and clamped at both ends.
+ */
+export function interpolateLogTable(
+  frequencies: number[],
+  values: number[],
+  targets: number[],
+): number[] {
+  if (frequencies.length === 0 || values.length === 0) return targets.map(() => 0);
+  const count = Math.min(frequencies.length, values.length);
+  const logFreqs: number[] = [];
+  for (let index = 0; index < count; index++) {
+    logFreqs.push(Math.log10(Math.max(frequencies[index], 1e-6)));
+  }
+  return targets.map((target) => {
+    const logTarget = Math.log10(Math.max(target, 1e-6));
+    if (logTarget <= logFreqs[0]) return values[0];
+    if (logTarget >= logFreqs[count - 1]) return values[count - 1];
+    for (let index = 1; index < count; index++) {
+      if (logTarget <= logFreqs[index]) {
+        const span = logFreqs[index] - logFreqs[index - 1];
+        const ratio = span === 0 ? 0 : (logTarget - logFreqs[index - 1]) / span;
+        return values[index - 1] + (values[index] - values[index - 1]) * ratio;
+      }
+    }
+    return values[count - 1];
+  });
+}
+
+/**
  * Computes per-band corrections for the chosen fit mode.
  *
  * - left-to-right: treat right as target, correct left only
@@ -258,6 +351,30 @@ export function buildSuggestions(
   });
 }
 
+/**
+ * Computes per-band corrections that move the overall measured response toward
+ * a target curve. The correction is scaled by the safety multiplier.
+ */
+export function buildTargetSuggestions(
+  measuredBands: number[],
+  targetBands: number[],
+  multiplier: number,
+): TargetSuggestion[] {
+  const safeMultiplier = Number.isFinite(multiplier) ? Math.max(0, multiplier) : DEFAULT_APPLY_MULTIPLIER;
+  return CALIBRATION_FREQUENCIES.map((frequency, index) => {
+    const targetDb = targetBands[index] ?? 0;
+    const measuredDb = measuredBands[index] ?? 0;
+    const correctionDb = targetDb - measuredDb;
+    return {
+      frequency,
+      targetDb,
+      measuredDb,
+      correctionDb,
+      deltaRaw: roundRaw(correctionDb * 16 * safeMultiplier),
+    };
+  });
+}
+
 export function getCurrentBaseRaw(field: FieldDef, baseValues: Record<string, string>): number {
   const raw = baseValues[field.key];
   const parsed = raw !== undefined ? Number(raw.trim()) : Number.NaN;
@@ -289,6 +406,39 @@ export function applyCalibrationPlan(
       : currentLeft;
     const nextRight = suggestion
       ? clamp(currentRight + suggestion.rightDeltaRaw, -OPTIMIZER_GAIN_LIMIT, OPTIMIZER_GAIN_LIMIT)
+      : currentRight;
+    newLeft.push(nextLeft);
+    newRight.push(nextRight);
+    if (nextLeft !== currentLeft) updates[band.gainLeft.key] = String(nextLeft);
+    if (nextRight !== currentRight) updates[band.gainRight.key] = String(nextRight);
+  }
+
+  return { updates, newLeft, newRight };
+}
+
+/**
+ * Adds the same suggested delta to both channels' base gains for each band
+ * (preserving the existing L/R balance while fitting the overall curve).
+ */
+export function applyTargetPlan(
+  suggestions: TargetSuggestion[],
+  bands: CalibrationBand[],
+  baseValues: Record<string, string>,
+): AppliedCalibrationPlan {
+  const byFrequency = new Map(suggestions.map((suggestion) => [suggestion.frequency, suggestion]));
+  const updates: Record<string, string> = {};
+  const newLeft: number[] = [];
+  const newRight: number[] = [];
+
+  for (const band of bands) {
+    const currentLeft = getCurrentBaseRaw(band.gainLeft, baseValues);
+    const currentRight = getCurrentBaseRaw(band.gainRight, baseValues);
+    const suggestion = byFrequency.get(band.frequency);
+    const nextLeft = suggestion
+      ? clamp(currentLeft + suggestion.deltaRaw, -OPTIMIZER_GAIN_LIMIT, OPTIMIZER_GAIN_LIMIT)
+      : currentLeft;
+    const nextRight = suggestion
+      ? clamp(currentRight + suggestion.deltaRaw, -OPTIMIZER_GAIN_LIMIT, OPTIMIZER_GAIN_LIMIT)
       : currentRight;
     newLeft.push(nextLeft);
     newRight.push(nextRight);

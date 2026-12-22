@@ -46,6 +46,21 @@ import {
   isMajorFrequencyTick,
   logFrequencyPosition,
 } from "../src/core/chart.ts";
+import {
+  CALIBRATION_FREQUENCIES,
+  applyCalibrationPlan,
+  buildLogSpectrum,
+  buildMeasuredChannelData,
+  buildSuggestions,
+  commonReferenceOffset,
+  extractBandLevels,
+  formatSignedDb,
+  formatSignedRaw,
+  getCurrentBaseRaw,
+  normalizeBands,
+  type CalibrationBand,
+  type CalibrationSuggestion,
+} from "../src/core/measurement.ts";
 import { cloneDraft, stableDraftsSnapshot } from "../src/core/snapshot.ts";
 import {
   EDITOR_META_PREFIX,
@@ -385,6 +400,147 @@ test("frequency chart uses a log frequency axis and nice dB ticks", () => {
   assert.equal(formatDbValue(-6.875), "-6.88 dB");
   assert.equal(formatDbValue(0), "0.00 dB");
   assert.equal(formatDbValue(null), "—");
+});
+
+test("measurement helpers extract 20-band levels and log spectrum from FFT bins", () => {
+  const sampleRate = 48000;
+  const fftSize = 16384;
+  const binCount = fftSize / 2;
+  const flat = new Array<number>(binCount).fill(-40);
+  const flatBands = extractBandLevels(flat, sampleRate, fftSize);
+  assert.equal(flatBands.length, 20);
+  assert.ok(flatBands.every((value) => Math.abs(value - -40) < 0.01));
+
+  const shaped = flat.map((_, bin) => {
+    const frequency = (bin * sampleRate) / fftSize;
+    return frequency >= 900 && frequency <= 1200 ? -10 : -90;
+  });
+  const bandLevels = extractBandLevels(shaped, sampleRate, fftSize);
+  const index1031 = CALIBRATION_FREQUENCIES.indexOf(1031);
+  const index47 = CALIBRATION_FREQUENCIES.indexOf(47);
+  assert.ok(Math.abs(bandLevels[index1031] - -10) < 0.05);
+  assert.ok(Math.abs(bandLevels[index47] - -90) < 0.05);
+
+  const spectrum = buildLogSpectrum(shaped, sampleRate, fftSize, 110);
+  assert.equal(spectrum.length, 110);
+  assert.ok(Math.abs(spectrum[0].frequency - 20) < 1e-6);
+  assert.ok(Math.abs(spectrum[109].frequency - 20000) < 1e-3);
+  assert.ok(spectrum.every((point, index) => index === 0 || point.frequency > spectrum[index - 1].frequency));
+
+  const data = buildMeasuredChannelData(shaped, sampleRate, fftSize);
+  assert.equal(data.bands.length, 20);
+  assert.ok(data.referenceLevel > -90 && data.referenceLevel < 0);
+  assert.equal(data.spectrum.length, 110);
+});
+
+test("calibration suggestions support left-to-right, right-to-left and average modes with a multiplier", () => {
+  const zeros = new Array<number>(20).fill(0);
+  const left = zeros.map((_, index) => (index === 1 ? -4 : index === 3 ? 2 : 0));
+  const right = zeros.map((_, index) => (index === 1 ? 0 : index === 3 ? -2 : 0));
+
+  const leftToRight = buildSuggestions(left, right, "left-to-right", 0.5);
+  assert.equal(leftToRight.length, 20);
+  assert.equal(leftToRight[1].leftDeltaRaw, 32); // +4 dB * 16 * 0.5
+  assert.equal(leftToRight[1].rightDeltaRaw, 0);
+  assert.equal(leftToRight[3].leftDeltaRaw, -32);
+  assert.equal(leftToRight[0].leftDeltaRaw, 0);
+  assert.equal(leftToRight[1].diffDb, -4);
+
+  const rightToLeft = buildSuggestions(left, right, "right-to-left", 0.5);
+  assert.equal(rightToLeft[1].leftDeltaRaw, 0);
+  assert.equal(rightToLeft[1].rightDeltaRaw, -32);
+  assert.equal(rightToLeft[3].rightDeltaRaw, 32);
+
+  const average = buildSuggestions(left, right, "average", 0.5);
+  assert.equal(average[1].leftDeltaRaw, 16); // +2 dB * 16 * 0.5
+  assert.equal(average[1].rightDeltaRaw, -16);
+  assert.equal(average[3].leftDeltaRaw, -16);
+  assert.equal(average[3].rightDeltaRaw, 16);
+
+  const full = buildSuggestions(left, right, "left-to-right", 1);
+  assert.equal(full[1].leftDeltaRaw, 64);
+
+  assert.equal(formatSignedRaw(32), "+32");
+  assert.equal(formatSignedRaw(-16), "-16");
+  assert.equal(formatSignedRaw(0), "0");
+  assert.equal(formatSignedDb(16), "+1.00 dB");
+  assert.equal(formatSignedDb(-8), "-0.50 dB");
+});
+
+test("calibration plan applies multiplier-scaled deltas to optimizer base values and clamps to ±480", () => {
+  const { analysis } = loadSample();
+  const info = analysis.infoMap.speaker_landscape;
+  const group = info.groups.find((item) => item.id === "optimizer-bands")!;
+  const bands: CalibrationBand[] = group.bandRows.map((row) => ({
+    frequency: Number(row.frequency),
+    gainLeft: row.fields.gain_left,
+    gainRight: row.fields.gain_right,
+  }));
+  const draft = createInitialDraft(info);
+
+  const rows: CalibrationSuggestion[] = CALIBRATION_FREQUENCIES.map((frequency) => ({
+    frequency,
+    leftDb: 0,
+    rightDb: 0,
+    diffDb: 0,
+    leftCorrectionDb: 0,
+    rightCorrectionDb: 0,
+    leftDeltaRaw: frequency === 47 ? 16 : 0,
+    rightDeltaRaw: frequency === 47 ? -16 : 0,
+  }));
+  const plan = applyCalibrationPlan(rows, bands, draft.baseValues);
+  // 47 Hz base: gain_left=50, gain_right=50 -> 66 / 34.
+  assert.equal(plan.updates[bands[0].gainLeft.key], "66");
+  assert.equal(plan.updates[bands[0].gainRight.key], "34");
+  assert.equal(Object.keys(plan.updates).length, 2);
+  assert.equal(plan.newLeft[0], 66);
+  assert.equal(plan.newRight[0], 34);
+  assert.equal(plan.newLeft[1], 50);
+
+  // Clamping at the documented ±480 limit and rounding of current base values.
+  const fakeField = (key: string, original: string) =>
+    ({ key, original } as Parameters<typeof getCurrentBaseRaw>[0]);
+  const clampedBands: CalibrationBand[] = [
+    {
+      frequency: 47,
+      gainLeft: fakeField("L", "470"),
+      gainRight: fakeField("R", "-470"),
+    },
+  ];
+  const clampedRows: CalibrationSuggestion[] = [
+    {
+      frequency: 47,
+      leftDb: 0,
+      rightDb: 0,
+      diffDb: 0,
+      leftCorrectionDb: 0,
+      rightCorrectionDb: 0,
+      leftDeltaRaw: 100,
+      rightDeltaRaw: -100,
+    },
+  ];
+  const clamped = applyCalibrationPlan(clampedRows, clampedBands, { L: "470.2", R: "-470" });
+  assert.equal(clamped.updates.L, "480");
+  assert.equal(clamped.updates.R, "-480");
+
+  assert.equal(getCurrentBaseRaw(fakeField("missing", "42.4"), {}), 42);
+  assert.equal(getCurrentBaseRaw(fakeField("bad", "50"), { bad: "abc" }), 50);
+});
+
+test("common reference offset keeps the L/R difference after normalisation", () => {
+  const left = Array.from({ length: 20 }, (_, index) => index * 0.5 - 2);
+  const right = left.map((value) => value + 6);
+  const offset = commonReferenceOffset(left, right);
+  assert.ok(Number.isFinite(offset));
+  const normalizedLeft = normalizeBands(left, offset)!;
+  const normalizedRight = normalizeBands(right, offset)!;
+  for (let index = 0; index < 20; index++) {
+    assert.ok(
+      Math.abs(normalizedLeft[index] - normalizedRight[index] - (left[index] - right[index])) < 1e-9,
+    );
+  }
+  assert.equal(commonReferenceOffset(null, null), 0);
+  assert.equal(normalizeBands(null, 3), null);
 });
 
 test("numeric delta is centred on level 7", () => {

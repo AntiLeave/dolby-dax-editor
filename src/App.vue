@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 import sampleXml from "./assets/dax-default.xml?raw";
+import ChannelCalibration from "./components/ChannelCalibration.vue";
 import ConfirmDialog from "./components/ConfirmDialog.vue";
 import FieldEditor from "./components/FieldEditor.vue";
 import FrequencyChart from "./components/FrequencyChart.vue";
@@ -27,11 +28,12 @@ import type { DocumentAnalysis, TuningDraft } from "./core/dax";
 import { parseXml, type XmlDocument } from "./core/xml";
 import { openXmlFile, saveXmlFile, supportsFileSystemAccess } from "./services/file";
 
-type TabId = "edit" | "curve" | "levels" | "xml";
+type TabId = "edit" | "curve" | "calibrate" | "levels" | "xml";
 
 const TABS: { id: TabId; label: string; icon: string }[] = [
   { id: "edit", label: "基准编辑", icon: "sliders" },
   { id: "curve", label: "频率曲线", icon: "wave" },
+  { id: "calibrate", label: "声道校准", icon: "mic" },
   { id: "levels", label: "级别总览", icon: "layers" },
   { id: "xml", label: "XML 输出", icon: "code" },
 ];
@@ -395,6 +397,15 @@ function clearAllImportedValues(): void {
   void clearImportedValues([...keys]);
 }
 
+function applyCalibration(updates: Record<string, string>): void {
+  const entries = Object.entries(updates);
+  if (entries.length === 0) return;
+  touchDraft((draft) => {
+    for (const [key, value] of entries) draft.baseValues[key] = value;
+  });
+  showToast(`已应用声道校准建议：更新 ${entries.length} 个基准字段`, "success");
+}
+
 function setSelection(keys: string[], selected: boolean): void {
   const next = new Set(selectedKeys.value);
   for (const key of keys) {
@@ -669,15 +680,22 @@ onBeforeUnmount(() => {
           />
 
           <FrequencyChart
-            v-else-if="activeTab === 'curve'"
+            v-if="activeTab === 'curve'"
             :info="selectedInfo"
             :evaluation="evaluation"
             :preview-level="previewLevel"
             @select-level="selectLevel"
           />
 
+          <ChannelCalibration
+            v-show="activeTab === 'calibrate'"
+            :info="selectedInfo"
+            :draft="selectedDraft"
+            @apply="applyCalibration"
+          />
+
           <LevelPreview
-            v-else-if="activeTab === 'levels'"
+            v-if="activeTab === 'levels'"
             :info="selectedInfo"
             :draft="selectedDraft"
             :evaluation="evaluation"
@@ -686,7 +704,7 @@ onBeforeUnmount(() => {
           />
 
           <XmlPreview
-            v-else-if="activeTab === 'xml' && generationResult"
+            v-if="activeTab === 'xml' && generationResult"
             :xml="generationResult.xml"
             :errors="generationResult.errors"
             :warnings="generationResult.warnings"

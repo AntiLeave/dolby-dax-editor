@@ -58,6 +58,10 @@ export interface FieldDef {
   kind: FieldKind;
   original: string;
   unitMeta?: FieldUnitMeta;
+  /** Band frequency in Hz for band_optimizer / band_regulator fields. */
+  frequency?: number;
+  /** Zero-based band index for band fields, -1 for non-band fields. */
+  bandIndex: number;
 }
 
 export interface BandRow {
@@ -269,6 +273,11 @@ function collectFields(tuning: XmlElement): FieldDef[] {
       if (editableAttrs.length === 0) continue;
 
       const frequency = getAttr(child, "frequency");
+      const frequencyNumber =
+        frequency !== undefined && parseStrictNumber(frequency) !== null
+          ? Number(frequency)
+          : undefined;
+      const bandIndex = frequency !== undefined ? occurrence : -1;
       const identifier = frequency !== undefined ? `${frequency} Hz` : undefined;
       const group = sectionForField(child.name, section);
       const tagText = tagLabel(child.name);
@@ -309,6 +318,8 @@ function collectFields(tuning: XmlElement): FieldDef[] {
           kind,
           original: attr.value,
           unitMeta,
+          frequency: frequencyNumber,
+          bandIndex,
         });
       }
     }
@@ -453,7 +464,13 @@ export interface ParsedRule {
 }
 
 interface CompiledFn {
-  call(base: unknown, level: number, offset: number): unknown;
+  call(
+    base: unknown,
+    level: number,
+    offset: number,
+    frequency: number,
+    bandIndex: number,
+  ): unknown;
 }
 
 type CacheEntry = { ok: true; fn: CompiledFn } | { ok: false; error: string };
@@ -474,7 +491,59 @@ function lerp(a: number, b: number, t: number): number {
   return a + (b - a) * t;
 }
 
-const ARROW_ALIASES: Record<string, "base" | "level" | "offset" | "center"> = {
+/**
+ * Piecewise-linear interpolation over a table of [x, y] points (clamped at
+ * both ends). With logX = true the x axis is interpolated logarithmically,
+ * which is convenient for frequency response / equal-loudness curves.
+ */
+function interp(x: number, points: unknown, logX = false): number {
+  if (typeof x !== "number" || !Number.isFinite(x)) {
+    throw new Error("interp 的 x 必须为有限数值");
+  }
+  if (logX && !(x > 0)) {
+    throw new Error("interp 对数插值时 x 必须大于 0（frequency 仅频段字段可用）");
+  }
+  if (!Array.isArray(points) || points.length === 0) {
+    throw new Error("interp 需要非空的点表：[[x, y], ...]");
+  }
+  const clean: { x: number; y: number }[] = [];
+  for (const point of points) {
+    if (!Array.isArray(point) || point.length < 2) {
+      throw new Error("interp 的点表格式应为 [[x, y], ...]");
+    }
+    const px = Number(point[0]);
+    const py = Number(point[1]);
+    if (!Number.isFinite(px) || !Number.isFinite(py)) {
+      throw new Error("interp 的点表必须只包含有限数值");
+    }
+    if (logX && !(px > 0)) {
+      throw new Error("interp 对数插值要求点表的 x 均大于 0");
+    }
+    clean.push({ x: px, y: py });
+  }
+  clean.sort((a, b) => a.x - b.x);
+  const project = (value: number): number => (logX ? Math.log10(value) : value);
+  const tx = project(x);
+  const first = clean[0];
+  const last = clean[clean.length - 1];
+  if (tx <= project(first.x)) return first.y;
+  if (tx >= project(last.x)) return last.y;
+  for (let index = 1; index < clean.length; index++) {
+    const a = clean[index - 1];
+    const b = clean[index];
+    const ta = project(a.x);
+    const tb = project(b.x);
+    if (tx <= tb) {
+      if (tb === ta) return b.y;
+      return lerp(a.y, b.y, (tx - ta) / (tb - ta));
+    }
+  }
+  return last.y;
+}
+
+type ArrowRole = "base" | "level" | "offset" | "center" | "frequency" | "bandIndex";
+
+const ARROW_ALIASES: Record<string, ArrowRole> = {
   base: "base",
   b: "base",
   v: "base",
@@ -489,6 +558,13 @@ const ARROW_ALIASES: Record<string, "base" | "level" | "offset" | "center"> = {
   center: "center",
   mid: "center",
   c: "center",
+  frequency: "frequency",
+  freq: "frequency",
+  hz: "frequency",
+  bandIndex: "bandIndex",
+  band: "bandIndex",
+  index: "bandIndex",
+  idx: "bandIndex",
 };
 
 function errorMessage(error: unknown): string {
@@ -511,24 +587,40 @@ function buildFunction(expr: string): CompiledFn {
       "level",
       "offset",
       "center",
+      "frequency",
+      "bandIndex",
       "clamp",
       "round",
       "lerp",
+      "interp",
       body,
     ) as (...args: unknown[]) => unknown;
 
     return {
-      call(base, level, offset) {
+      call(base, level, offset, frequency, bandIndex) {
         const center = LEVEL_CENTER;
-        const arrow = factory(base, level, offset, center, clamp, round, lerp);
+        const arrow = factory(
+          base,
+          level,
+          offset,
+          center,
+          frequency,
+          bandIndex,
+          clamp,
+          round,
+          lerp,
+          interp,
+        );
         if (typeof arrow !== "function") throw new Error("表达式不是有效的函数");
-        const fallbackArgs = [base, level, offset, center];
+        const fallbackArgs = [base, level, offset, center, frequency, bandIndex];
         const args = paramNames.map((name, index) => {
           const role = ARROW_ALIASES[name];
           if (role === "base") return base;
           if (role === "level") return level;
           if (role === "offset") return offset;
           if (role === "center") return center;
+          if (role === "frequency") return frequency;
+          if (role === "bandIndex") return bandIndex;
           return fallbackArgs[index];
         });
         return (arrow as (...args: unknown[]) => unknown)(...args);
@@ -541,15 +633,29 @@ function buildFunction(expr: string): CompiledFn {
     "level",
     "offset",
     "center",
+    "frequency",
+    "bandIndex",
     "clamp",
     "round",
     "lerp",
+    "interp",
     body,
   ) as (...args: unknown[]) => unknown;
 
   return {
-    call(base, level, offset) {
-      return evaluator(base, level, offset, LEVEL_CENTER, clamp, round, lerp);
+    call(base, level, offset, frequency, bandIndex) {
+      return evaluator(
+        base,
+        level,
+        offset,
+        LEVEL_CENTER,
+        frequency,
+        bandIndex,
+        clamp,
+        round,
+        lerp,
+        interp,
+      );
     },
   };
 }
@@ -688,7 +794,9 @@ function evaluateFieldAtLevel(
   const expr = parsed.expr ?? parsed.text;
   const fn = getCompiledFn(expr);
   const baseTyped = parseTypedBase(field.kind, normalizedBase);
-  const result = fn.call(baseTyped, level, offset);
+  const frequency = field.frequency ?? 0;
+  const bandIndex = field.bandIndex;
+  const result = fn.call(baseTyped, level, offset, frequency, bandIndex);
   return normalizeFunctionResult(field, baseTyped, result);
 }
 
@@ -1455,6 +1563,11 @@ export const BATCH_SCOPES: BatchScopeOption[] = [
   { id: "numeric", label: "全部数值 / 数组字段", description: "所有可参与数值步进与数值函数的字段" },
   { id: "bool", label: "全部布尔开关", description: "所有 true / false 开关字段" },
   {
+    id: "optimizer_all",
+    label: "优化频段 · 左+右全部增益",
+    description: "audio-optimizer-bands 的 20 个频段 gain_left 与 gain_right（40 个字段）",
+  },
+  {
     id: "optimizer_gain_left",
     label: "优化频段 · 左声道增益",
     description: "audio-optimizer-bands 的 20 个 gain_left",
@@ -1496,6 +1609,12 @@ export function resolveBatchScope(
       return fields.filter((field) => field.kind === "number" || field.kind === "vector");
     case "bool":
       return fields.filter((field) => field.kind === "bool");
+    case "optimizer_all":
+      return fields.filter(
+        (field) =>
+          field.group === "optimizer-bands" &&
+          (field.attr === "gain_left" || field.attr === "gain_right"),
+      );
     case "optimizer_gain_left":
       return fields.filter((field) => field.group === "optimizer-bands" && field.attr === "gain_left");
     case "optimizer_gain_right":
@@ -1572,6 +1691,11 @@ export const RULE_EXAMPLES: RuleExample[] = [
     label: "开关分段",
     rule: "level <= 5",
     hint: "布尔字段：返回 true / false",
+  },
+  {
+    label: "等响曲线（按频段）",
+    rule: "frequency > 0 ? base + (7 - level) * interp(frequency, [[47,20],[141,16],[234,13],[328,10],[469,8],[656,6],[844,4],[1031,0],[3000,0],[3750,1],[4688,2],[5813,3],[7125,4],[9000,5],[11250,6],[13875,5],[19688,3]], true) : base",
+    hint: "一条规则适配优化频段全部频率：frequency + interp",
   },
 ];
 

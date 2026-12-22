@@ -117,7 +117,7 @@ const applyLabel = computed(() => {
   return `应用规则到 ${targets.value.length} 个字段`;
 });
 
-const quickExampleLabels = ["线性步进", "分段曲线", "箭头函数"];
+const quickExampleLabels = ["线性步进", "分段曲线", "箭头函数", "等响曲线（按频段）"];
 const quickExamples = computed(() =>
   RULE_EXAMPLES.filter((example) => quickExampleLabels.includes(example.label)),
 );
@@ -457,15 +457,25 @@ function issueText(issue: ValidationIssue): string {
             <span>当前级别，{{ LEVEL_START }}–{{ LEVEL_END }}（中心 L{{ LEVEL_CENTER }}）</span>
             <code>offset</code>
             <span>相对中心级的偏移：<code>level - {{ LEVEL_CENTER }}</code></span>
+            <code>frequency</code>
+            <span>当前频段频率（Hz），仅 <code>band_optimizer</code> / <code>band_regulator</code> 频段字段可用；其余字段为 0</span>
+            <code>bandIndex</code>
+            <span>当前频段下标（0 起），非频段字段为 -1</span>
             <code>clamp(x, a, b)</code>
             <span>把数值限制在 [a, b] 范围内</span>
             <code>round(x, d)</code>
             <span>四舍五入到 d 位小数</span>
             <code>lerp(a, b, t)</code>
             <span>在 a 与 b 之间按 t 线性插值</span>
+            <code>interp(x, pts, logX?)</code>
+            <span>
+              按 <code>[[x, y], ...]</code> 点表分段线性插值（两端夹紧）；<code>logX = true</code>
+              时按对数 x 插值，适合频率 / 等响曲线
+            </span>
           </div>
           <p class="help-note">
-            也可以写箭头函数，如 <code>(base, level, offset) =&gt; ...</code> 或 <code>level =&gt; ...</code>；
+            也可以写箭头函数，如 <code>(base, level, offset, frequency) =&gt; ...</code> 或
+            <code>level =&gt; ...</code>，支持语句块写法；
             数组字段必须返回等长数组（返回单个数值时会广播到所有项）。布尔字段请返回
             <code>true</code> / <code>false</code>。
           </p>

@@ -14,6 +14,7 @@ import {
 } from "../src/core/xml.ts";
 import {
   LEVELS,
+  RULE_EXAMPLES,
   analyzeDocument,
   collectDraftIssues,
   createInitialDraft,
@@ -478,6 +479,164 @@ test("vector and boolean function rules", () => {
   });
   const deltaOnBool = previewRuleValue(regEnable, "true", "-1", 8);
   assert.equal(deltaOnBool.ok, false);
+});
+
+test("rule functions receive frequency and bandIndex for band fields", () => {
+  const { analysis } = loadSample();
+  const info = analysis.infoMap.speaker_landscape;
+  const findBand = (freq: string, attr: string) =>
+    info.fields.find(
+      (field) => field.tag === "band_optimizer" && field.attr === attr && field.identifier === freq,
+    )!;
+  const gain47 = findBand("47 Hz", "gain_left");
+  const gain3750 = findBand("3750 Hz", "gain_left");
+  const boost = info.fields.find((field) => field.tag === "bass-enhancer-boost")!;
+  const threshold = info.fields.find(
+    (field) =>
+      field.tag === "band_regulator" &&
+      field.attr === "threshold_low" &&
+      field.identifier === "141 Hz",
+  )!;
+
+  assert.equal(gain47.frequency, 47);
+  assert.equal(gain47.bandIndex, 0);
+  assert.equal(gain3750.frequency, 3750);
+  assert.equal(gain3750.bandIndex, 12);
+  assert.equal(threshold.frequency, 141);
+  assert.equal(threshold.bandIndex, 1);
+  assert.equal(boost.frequency, undefined);
+  assert.equal(boost.bandIndex, -1);
+
+  // Outer frequency / bandIndex variables.
+  assert.deepEqual(
+    previewRuleValue(gain47, "50", "base + (7 - level) * (frequency < 500 ? 10 : 0)", 1),
+    { ok: true, value: "110" },
+  );
+  assert.deepEqual(
+    previewRuleValue(gain3750, "-25", "base + (7 - level) * (frequency < 500 ? 10 : 0)", 1),
+    { ok: true, value: "-25" },
+  );
+  assert.deepEqual(
+    previewRuleValue(gain47, "50", "base + (7 - level) * (bandIndex < 5 ? 8 : 0)", 1),
+    { ok: true, value: "98" },
+  );
+
+  // Arrow parameters are mapped by name, including frequency.
+  assert.deepEqual(
+    previewRuleValue(
+      gain47,
+      "50",
+      "(base, level, offset, frequency) => base - offset * (frequency === 47 ? 12 : 0)",
+      8,
+    ),
+    { ok: true, value: "38" },
+  );
+  // Arrow function with a statement block.
+  assert.deepEqual(
+    previewRuleValue(
+      gain47,
+      "50",
+      "(base, level, offset, frequency) => { const k = frequency < 100 ? 6 : 0; return base - offset * k; }",
+      1,
+    ),
+    { ok: true, value: "86" },
+  );
+
+  // Non-band fields get frequency = 0 and bandIndex = -1.
+  assert.deepEqual(
+    previewRuleValue(boost, "84", "frequency === 0 && bandIndex === -1 ? base + 1 : base", 8),
+    { ok: true, value: "85" },
+  );
+  const logError = previewRuleValue(
+    boost,
+    "84",
+    "base + (7 - level) * interp(frequency, [[47,20],[141,16]], true)",
+    1,
+  );
+  assert.equal(logError.ok, false);
+  assert.match(logError.ok ? "" : logError.error, /interp 对数插值时 x 必须大于 0/);
+});
+
+test("interp helper supports linear and logarithmic interpolation", () => {
+  const { analysis } = loadSample();
+  const info = analysis.infoMap.speaker_landscape;
+  const band = info.fields.find(
+    (field) => field.tag === "band_optimizer" && field.attr === "gain_left" && field.identifier === "1031 Hz",
+  )!;
+
+  assert.deepEqual(previewRuleValue(band, "0", "interp(5, [[0,10],[10,20]])", 7), {
+    ok: true,
+    value: "15",
+  });
+  // Clamped at both ends.
+  assert.deepEqual(previewRuleValue(band, "0", "interp(-10, [[0,10],[10,20]])", 7), {
+    ok: true,
+    value: "10",
+  });
+  assert.deepEqual(previewRuleValue(band, "0", "interp(99, [[0,10],[10,20]])", 7), {
+    ok: true,
+    value: "20",
+  });
+  // Log interpolation: 200 Hz is the geometric mean of 100 and 400 -> midpoint 20.
+  assert.deepEqual(previewRuleValue(band, "0", "interp(200, [[100,10],[400,30]], true)", 7), {
+    ok: true,
+    value: "20",
+  });
+  // The table is sorted internally.
+  assert.deepEqual(previewRuleValue(band, "0", "interp(200, [[400,30],[100,10]], true)", 7), {
+    ok: true,
+    value: "20",
+  });
+  const invalid = previewRuleValue(band, "0", "interp(0, [[100,10],[400,30]], true)", 7);
+  assert.equal(invalid.ok, false);
+});
+
+test("one equal-loudness rule applies to all optimizer bands via frequency", () => {
+  const { analysis } = loadSample();
+  const info = analysis.infoMap.speaker_landscape;
+  const equalLoudness = RULE_EXAMPLES.find((example) => example.label === "等响曲线（按频段）");
+  assert.ok(equalLoudness, "equal-loudness example should exist");
+
+  const scope = resolveBatchScope("optimizer_all", info.fields, []);
+  assert.equal(scope.length, 40);
+  const ruleInputs: Record<string, string> = {};
+  for (const field of scope) ruleInputs[field.key] = equalLoudness.rule;
+
+  const evaluation = evaluateFields(
+    info.fields,
+    Object.fromEntries(info.fields.map((field) => [field.key, field.original])),
+    ruleInputs,
+  );
+
+  const find = (attr: string, freq: string) =>
+    info.fields.find(
+      (field) => field.tag === "band_optimizer" && field.attr === attr && field.identifier === freq,
+    )!;
+  const val = (field: (typeof info.fields)[number], level: number) =>
+    evaluation.byField[field.key].values[level];
+
+  for (const field of scope) {
+    const fieldEval = evaluation.byField[field.key];
+    assert.equal(fieldEval.ruleError, undefined, `${field.label} ${field.attr}: ${fieldEval.ruleError}`);
+    // L7 is the center: the compensation term is 0 for every band.
+    assert.equal(fieldEval.values[7], fieldEval.baseValue);
+  }
+
+  const left47 = find("gain_left", "47 Hz"); // base 50, k = 20
+  const right47 = find("gain_right", "47 Hz");
+  const left1031 = find("gain_left", "1031 Hz"); // k = 0
+  const left3000 = find("gain_left", "3000 Hz"); // k = 0
+  const left11250 = find("gain_left", "11250 Hz"); // base -20, k = 6
+
+  assert.equal(val(left47, 1), "170"); // 50 + 6 * 20
+  assert.equal(val(right47, 1), "170");
+  assert.equal(val(left47, 15), "-110"); // 50 - 8 * 20
+  for (const level of LEVELS) {
+    assert.equal(val(left1031, level), left1031.original);
+    assert.equal(val(left3000, level), left3000.original);
+  }
+  assert.equal(val(left11250, 1), "16"); // -20 + 6 * 6
+  assert.equal(val(left11250, 15), "-68"); // -20 - 8 * 6
 });
 
 test("evaluateFields validates base values and counts rules", () => {
@@ -951,6 +1110,7 @@ test("each base tuning can own an independent generated series", () => {
 test("batch scopes resolve predictable field sets", () => {
   const { analysis } = loadSample();
   const info = analysis.infoMap.speaker_landscape;
+  assert.equal(resolveBatchScope("optimizer_all", info.fields, []).length, 40);
   assert.equal(resolveBatchScope("optimizer_gain_left", info.fields, []).length, 20);
   assert.equal(resolveBatchScope("optimizer_gain_right", info.fields, []).length, 20);
   assert.equal(resolveBatchScope("regulator_threshold_low", info.fields, []).length, 20);

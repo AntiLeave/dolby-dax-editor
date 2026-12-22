@@ -42,12 +42,23 @@ export interface MeasuredChannelData {
   referenceLevel: number;
 }
 
+export interface FitRange {
+  lowHz: number;
+  highHz: number;
+}
+
+export const FIT_RANGE_MIN = 20;
+export const FIT_RANGE_MAX = 20000;
+export const DEFAULT_FIT_RANGE: FitRange = { lowHz: 200, highHz: 20000 };
+
 export interface CalibrationSuggestion {
   frequency: number;
   leftDb: number;
   rightDb: number;
   /** leftDb - rightDb */
   diffDb: number;
+  /** Whether this band is inside the active fit range. */
+  inRange: boolean;
   /** Correction before applying the safety multiplier (dB). */
   leftCorrectionDb: number;
   rightCorrectionDb: number;
@@ -72,10 +83,42 @@ export interface TargetSuggestion {
   frequency: number;
   targetDb: number;
   measuredDb: number;
+  /** Whether this band is inside the active fit range. */
+  inRange: boolean;
   /** targetDb - measuredDb (positive means the band needs a boost). */
   correctionDb: number;
   /** Correction after multiplier and rounding, in raw 1/16 dB units. */
   deltaRaw: number;
+}
+
+/** Clamps the fit range into 20–20000 Hz and keeps lowHz <= highHz. */
+export function normalizeFitRange(lowHz: number, highHz: number): FitRange {
+  const low = clamp(
+    Number.isFinite(lowHz) ? lowHz : DEFAULT_FIT_RANGE.lowHz,
+    FIT_RANGE_MIN,
+    FIT_RANGE_MAX,
+  );
+  const high = clamp(
+    Number.isFinite(highHz) ? highHz : DEFAULT_FIT_RANGE.highHz,
+    FIT_RANGE_MIN,
+    FIT_RANGE_MAX,
+  );
+  return low <= high ? { lowHz: low, highHz: high } : { lowHz: high, highHz: low };
+}
+
+export function isFrequencyInFitRange(frequency: number, range: FitRange): boolean {
+  return frequency >= range.lowHz && frequency <= range.highHz;
+}
+
+export function countBandsInFitRange(
+  frequencies: number[],
+  range: FitRange = DEFAULT_FIT_RANGE,
+): number {
+  let count = 0;
+  for (const frequency of frequencies) {
+    if (isFrequencyInFitRange(frequency, range)) count++;
+  }
+  return count;
 }
 
 export interface TargetCurvePreset {
@@ -322,11 +365,13 @@ export function buildSuggestions(
   rightBands: number[],
   mode: FitMode,
   multiplier: number,
+  range: FitRange = DEFAULT_FIT_RANGE,
 ): CalibrationSuggestion[] {
   const safeMultiplier = Number.isFinite(multiplier) ? Math.max(0, multiplier) : DEFAULT_APPLY_MULTIPLIER;
   return CALIBRATION_FREQUENCIES.map((frequency, index) => {
     const leftDb = leftBands[index] ?? 0;
     const rightDb = rightBands[index] ?? 0;
+    const inRange = isFrequencyInFitRange(frequency, range);
     let leftCorrectionDb = 0;
     let rightCorrectionDb = 0;
     if (mode === "left-to-right") {
@@ -343,10 +388,11 @@ export function buildSuggestions(
       leftDb,
       rightDb,
       diffDb: leftDb - rightDb,
+      inRange,
       leftCorrectionDb,
       rightCorrectionDb,
-      leftDeltaRaw: roundRaw(leftCorrectionDb * 16 * safeMultiplier),
-      rightDeltaRaw: roundRaw(rightCorrectionDb * 16 * safeMultiplier),
+      leftDeltaRaw: inRange ? roundRaw(leftCorrectionDb * 16 * safeMultiplier) : 0,
+      rightDeltaRaw: inRange ? roundRaw(rightCorrectionDb * 16 * safeMultiplier) : 0,
     };
   });
 }
@@ -359,18 +405,21 @@ export function buildTargetSuggestions(
   measuredBands: number[],
   targetBands: number[],
   multiplier: number,
+  range: FitRange = DEFAULT_FIT_RANGE,
 ): TargetSuggestion[] {
   const safeMultiplier = Number.isFinite(multiplier) ? Math.max(0, multiplier) : DEFAULT_APPLY_MULTIPLIER;
   return CALIBRATION_FREQUENCIES.map((frequency, index) => {
     const targetDb = targetBands[index] ?? 0;
     const measuredDb = measuredBands[index] ?? 0;
     const correctionDb = targetDb - measuredDb;
+    const inRange = isFrequencyInFitRange(frequency, range);
     return {
       frequency,
       targetDb,
       measuredDb,
+      inRange,
       correctionDb,
-      deltaRaw: roundRaw(correctionDb * 16 * safeMultiplier),
+      deltaRaw: inRange ? roundRaw(correctionDb * 16 * safeMultiplier) : 0,
     };
   });
 }
@@ -401,12 +450,14 @@ export function applyCalibrationPlan(
     const currentLeft = getCurrentBaseRaw(band.gainLeft, baseValues);
     const currentRight = getCurrentBaseRaw(band.gainRight, baseValues);
     const suggestion = byFrequency.get(band.frequency);
-    const nextLeft = suggestion
-      ? clamp(currentLeft + suggestion.leftDeltaRaw, -OPTIMIZER_GAIN_LIMIT, OPTIMIZER_GAIN_LIMIT)
-      : currentLeft;
-    const nextRight = suggestion
-      ? clamp(currentRight + suggestion.rightDeltaRaw, -OPTIMIZER_GAIN_LIMIT, OPTIMIZER_GAIN_LIMIT)
-      : currentRight;
+    const nextLeft =
+      suggestion && suggestion.inRange
+        ? clamp(currentLeft + suggestion.leftDeltaRaw, -OPTIMIZER_GAIN_LIMIT, OPTIMIZER_GAIN_LIMIT)
+        : currentLeft;
+    const nextRight =
+      suggestion && suggestion.inRange
+        ? clamp(currentRight + suggestion.rightDeltaRaw, -OPTIMIZER_GAIN_LIMIT, OPTIMIZER_GAIN_LIMIT)
+        : currentRight;
     newLeft.push(nextLeft);
     newRight.push(nextRight);
     if (nextLeft !== currentLeft) updates[band.gainLeft.key] = String(nextLeft);
@@ -434,12 +485,14 @@ export function applyTargetPlan(
     const currentLeft = getCurrentBaseRaw(band.gainLeft, baseValues);
     const currentRight = getCurrentBaseRaw(band.gainRight, baseValues);
     const suggestion = byFrequency.get(band.frequency);
-    const nextLeft = suggestion
-      ? clamp(currentLeft + suggestion.deltaRaw, -OPTIMIZER_GAIN_LIMIT, OPTIMIZER_GAIN_LIMIT)
-      : currentLeft;
-    const nextRight = suggestion
-      ? clamp(currentRight + suggestion.deltaRaw, -OPTIMIZER_GAIN_LIMIT, OPTIMIZER_GAIN_LIMIT)
-      : currentRight;
+    const nextLeft =
+      suggestion && suggestion.inRange
+        ? clamp(currentLeft + suggestion.deltaRaw, -OPTIMIZER_GAIN_LIMIT, OPTIMIZER_GAIN_LIMIT)
+        : currentLeft;
+    const nextRight =
+      suggestion && suggestion.inRange
+        ? clamp(currentRight + suggestion.deltaRaw, -OPTIMIZER_GAIN_LIMIT, OPTIMIZER_GAIN_LIMIT)
+        : currentRight;
     newLeft.push(nextLeft);
     newRight.push(nextRight);
     if (nextLeft !== currentLeft) updates[band.gainLeft.key] = String(nextLeft);

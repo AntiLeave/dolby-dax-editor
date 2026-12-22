@@ -4,13 +4,17 @@ import type { TuningDraft, TuningInfo } from "../core/dax";
 import {
   CALIBRATION_FREQUENCIES,
   DEFAULT_APPLY_MULTIPLIER,
+  DEFAULT_FIT_RANGE,
   TARGET_CURVES,
   applyTargetPlan,
   buildTargetSuggestions,
+  countBandsInFitRange,
   formatSignedDb,
   formatSignedRaw,
   getCurrentBaseRaw,
   interpolateLogTable,
+  isFrequencyInFitRange,
+  normalizeFitRange,
   normalizeToAnchor,
   type CalibrationBand,
   type MeasuredChannelData,
@@ -133,6 +137,39 @@ function onMultiplierBlur(): void {
   multiplierText.value = multiplierLabel.value;
 }
 
+const fitLowText = ref(String(DEFAULT_FIT_RANGE.lowHz));
+const fitHighText = ref(String(DEFAULT_FIT_RANGE.highHz));
+
+function parseFitBound(text: string, fallback: number): number {
+  const trimmed = String(text ?? "").trim();
+  if (trimmed === "") return fallback;
+  const value = Number(trimmed);
+  return Number.isFinite(value) ? value : fallback;
+}
+
+const fitRange = computed(() =>
+  normalizeFitRange(
+    parseFitBound(fitLowText.value, DEFAULT_FIT_RANGE.lowHz),
+    parseFitBound(fitHighText.value, DEFAULT_FIT_RANGE.highHz),
+  ),
+);
+const fitBandCount = computed(() => countBandsInFitRange(CALIBRATION_FREQUENCIES, fitRange.value));
+const fitRangeLabel = computed(() => `${fitRange.value.lowHz}–${fitRange.value.highHz} Hz`);
+
+function onFitLowInput(event: Event): void {
+  fitLowText.value = (event.target as HTMLInputElement).value;
+}
+
+function onFitHighInput(event: Event): void {
+  fitHighText.value = (event.target as HTMLInputElement).value;
+}
+
+function onFitRangeBlur(): void {
+  const range = fitRange.value;
+  fitLowText.value = String(range.lowHz);
+  fitHighText.value = String(range.highHz);
+}
+
 const measurement = ref<MeasuredChannelData | null>(null);
 const measuring = ref(false);
 const progress = ref(0);
@@ -168,7 +205,12 @@ const weakSignal = computed(
 
 const suggestions = computed(() => {
   if (!measuredBands.value) return [];
-  return buildTargetSuggestions(measuredBands.value, targetBands.value, safeMultiplier.value);
+  return buildTargetSuggestions(
+    measuredBands.value,
+    targetBands.value,
+    safeMultiplier.value,
+    fitRange.value,
+  );
 });
 
 const previewBaseValues = computed(() =>
@@ -183,6 +225,7 @@ interface SuggestionRowView {
   frequency: number;
   targetDb: number;
   measuredDb: number;
+  inRange: boolean;
   correctionDb: number;
   deltaRaw: number;
   currentLeft: number;
@@ -203,6 +246,7 @@ const suggestionRows = computed<SuggestionRowView[]>(() => {
       frequency: row.frequency,
       targetDb: row.targetDb,
       measuredDb: row.measuredDb,
+      inRange: row.inRange,
       correctionDb: row.correctionDb,
       deltaRaw: row.deltaRaw,
       currentLeft,
@@ -224,6 +268,8 @@ const appliedSignature = computed(() =>
     targetId.value,
     targetBands.value.map((value) => Math.round(value * 100) / 100),
     safeMultiplier.value,
+    fitRange.value.lowHz,
+    fitRange.value.highHz,
     suggestions.value.map((row) => [row.frequency, row.deltaRaw]),
   ]),
 );
@@ -238,6 +284,7 @@ const canApply = computed(
 const applyLabel = computed(() => {
   if (applied.value) return "已应用建议";
   if (!hasMeasurement.value) return "请先完成整体频响测量";
+  if (fitBandCount.value === 0) return "拟合范围内没有频段";
   if (changedKeys.value.length === 0) return "当前已匹配目标曲线，无需调整";
   return `一键应用建议（×${multiplierLabel.value} · ${changedKeys.value.length} 个字段）`;
 });
@@ -372,11 +419,15 @@ const estimatedPath = computed(() => curvePath(estimatedCurve.value));
 
 const measuredDots = computed(() => {
   if (!measuredBands.value) return [];
-  return measuredBands.value.map((db, index) => ({
-    frequency: bands.value[index]?.frequency ?? CALIBRATION_FREQUENCIES[index],
-    x: xForFrequency(bands.value[index]?.frequency ?? CALIBRATION_FREQUENCIES[index]),
-    y: yForDb(db),
-  }));
+  return measuredBands.value.map((db, index) => {
+    const frequency = bands.value[index]?.frequency ?? CALIBRATION_FREQUENCIES[index];
+    return {
+      frequency,
+      x: xForFrequency(frequency),
+      y: yForDb(db),
+      inRange: isFrequencyInFitRange(frequency, fitRange.value),
+    };
+  });
 });
 
 const xTicks = computed(() =>
@@ -399,6 +450,18 @@ const yTicks = computed(() =>
     label: value > 0 ? `+${value}` : String(value),
   })),
 );
+
+const fitRangeGeometry = computed(() => {
+  const lowX = xForFrequency(fitRange.value.lowHz);
+  const highX = xForFrequency(fitRange.value.highHz);
+  const plotRight = MARGIN.left + PLOT_W;
+  return {
+    lowX,
+    highX,
+    leftWidth: Math.max(0, lowX - MARGIN.left),
+    rightWidth: Math.max(0, plotRight - highX),
+  };
+});
 
 watch(
   () => props.info.name,
@@ -528,9 +591,9 @@ onBeforeUnmount(() => {
     <section class="fit-card">
       <div class="fit-head">
         <div>
-          <h3>目标曲线与倍率</h3>
+          <h3>目标曲线与拟合设置</h3>
           <p>
-            目标曲线以 1 kHz 为 0 dB 参考；测量结果会自动对齐到 1031 Hz 频段后计算差值。
+            目标曲线以 1 kHz 为 0 dB 参考；测量结果会自动对齐到 1031 Hz 频段后在拟合范围内计算差值，范围外频段保持不变。
           </p>
         </div>
       </div>
@@ -550,6 +613,43 @@ onBeforeUnmount(() => {
             <strong>{{ option.label }}</strong>
             <span>{{ option.hint }}</span>
           </button>
+        </div>
+
+        <div class="range-field">
+          <span class="range-label">拟合范围</span>
+          <div class="range-inputs">
+            <span class="range-input">
+              <input
+                :value="fitLowText"
+                type="number"
+                min="20"
+                max="20000"
+                step="10"
+                inputmode="numeric"
+                aria-label="拟合范围最低频率（Hz）"
+                @input="onFitLowInput"
+                @blur="onFitRangeBlur"
+              />
+            </span>
+            <em class="range-sep">–</em>
+            <span class="range-input">
+              <input
+                :value="fitHighText"
+                type="number"
+                min="20"
+                max="20000"
+                step="10"
+                inputmode="numeric"
+                aria-label="拟合范围最高频率（Hz）"
+                @input="onFitHighInput"
+                @blur="onFitRangeBlur"
+              />
+            </span>
+            <em class="range-unit">Hz</em>
+          </div>
+          <em class="range-hint">
+            默认 200–20000 Hz，范围外频段不变更基准（{{ fitBandCount }}/20 参与拟合）
+          </em>
         </div>
 
         <label class="multiplier-field">
@@ -580,7 +680,7 @@ onBeforeUnmount(() => {
       <div class="chart-head">
         <div>
           <h3>实测 vs 目标曲线</h3>
-          <p>对数频率轴 20 Hz – 20 kHz · 纵轴为相对 1 kHz 的 dB</p>
+          <p>对数频率轴 20 Hz – 20 kHz · 纵轴为相对 1 kHz 的 dB · 阴影为拟合范围外</p>
         </div>
         <div class="chart-legend">
           <span class="lg"><i class="sample measured"></i>实测</span>
@@ -608,6 +708,23 @@ onBeforeUnmount(() => {
             :height="PLOT_H"
             rx="8"
             class="plot-bg"
+          />
+
+          <rect
+            v-if="fitRangeGeometry.leftWidth > 0.5"
+            :x="MARGIN.left"
+            :y="MARGIN.top"
+            :width="fitRangeGeometry.leftWidth"
+            :height="PLOT_H"
+            class="range-shade"
+          />
+          <rect
+            v-if="fitRangeGeometry.rightWidth > 0.5"
+            :x="fitRangeGeometry.highX"
+            :y="MARGIN.top"
+            :width="fitRangeGeometry.rightWidth"
+            :height="PLOT_H"
+            class="range-shade"
           />
 
           <g v-for="tick in yTicks" :key="`y-${tick.value}`">
@@ -689,6 +806,41 @@ onBeforeUnmount(() => {
             相对 dB（1 kHz 对齐）
           </text>
 
+          <line
+            v-if="fitRangeGeometry.leftWidth > 0.5"
+            :x1="fitRangeGeometry.lowX"
+            :x2="fitRangeGeometry.lowX"
+            :y1="MARGIN.top"
+            :y2="MARGIN.top + PLOT_H"
+            class="range-bound"
+          />
+          <line
+            v-if="fitRangeGeometry.rightWidth > 0.5"
+            :x1="fitRangeGeometry.highX"
+            :x2="fitRangeGeometry.highX"
+            :y1="MARGIN.top"
+            :y2="MARGIN.top + PLOT_H"
+            class="range-bound"
+          />
+          <text
+            v-if="fitRangeGeometry.leftWidth >= 34"
+            :x="MARGIN.left + fitRangeGeometry.leftWidth / 2"
+            :y="MARGIN.top + 14"
+            text-anchor="middle"
+            class="range-out-label"
+          >
+            范围外
+          </text>
+          <text
+            v-if="fitRangeGeometry.rightWidth >= 34"
+            :x="fitRangeGeometry.highX + fitRangeGeometry.rightWidth / 2"
+            :y="MARGIN.top + 14"
+            text-anchor="middle"
+            class="range-out-label"
+          >
+            范围外
+          </text>
+
           <path v-if="targetPath" :d="targetPath" class="trace-target" />
           <path v-if="estimatedPath" :d="estimatedPath" class="trace-estimated" />
           <path v-if="measuredPath" :d="measuredPath" class="trace-measured" />
@@ -700,6 +852,7 @@ onBeforeUnmount(() => {
             :cy="dot.y"
             r="3"
             class="dot-measured"
+            :class="{ outside: !dot.inRange }"
           />
         </svg>
       </div>
@@ -725,7 +878,7 @@ onBeforeUnmount(() => {
       <template v-else>
         <div class="fit-summary">
           <span>
-            共 <strong>{{ suggestionRows.length }}</strong> 个频段 ·
+            拟合范围 <strong>{{ fitRangeLabel }}</strong>（<strong>{{ fitBandCount }}</strong> / 20 频段） ·
             {{ applied ? "已修改" : "将修改" }}
             <strong>{{ changedKeys.length }}</strong> 个基准字段
           </span>
@@ -735,6 +888,9 @@ onBeforeUnmount(() => {
           <span class="target-note">
             目标：<strong>{{ targetOption.label }}</strong>
             <template v-if="targetId === 'custom'"> · 可在下表「目标」列直接编辑</template>
+          </span>
+          <span v-if="fitBandCount === 0" class="range-empty-note">
+            当前拟合范围不包含任何 DAX 频段，请调整范围
           </span>
           <span v-if="applied" class="applied-note">
             <Icon name="check" :size="12" />
@@ -755,7 +911,11 @@ onBeforeUnmount(() => {
               </tr>
             </thead>
             <tbody>
-              <tr v-for="(row, index) in suggestionRows" :key="row.frequency">
+              <tr
+                v-for="(row, index) in suggestionRows"
+                :key="row.frequency"
+                :class="{ 'out-of-range': !row.inRange }"
+              >
                 <td class="col-freq">{{ row.frequency }} Hz</td>
                 <td class="col-val target">
                   <input
@@ -778,7 +938,8 @@ onBeforeUnmount(() => {
                   {{ formatDbDelta(row.correctionDb) }}
                 </td>
                 <td class="col-adjust">
-                  <template v-if="row.deltaRaw === 0">—</template>
+                  <span v-if="!row.inRange" class="range-out-tag">范围外</span>
+                  <template v-else-if="row.deltaRaw === 0">—</template>
                   <template v-else>
                     <span class="adj" :class="row.deltaRaw > 0 ? 'boost' : 'cut'">
                       {{ formatSignedRaw(row.deltaRaw) }}（{{ formatSignedDb(row.deltaRaw) }}）
@@ -805,8 +966,8 @@ onBeforeUnmount(() => {
 
         <div class="fit-footer">
           <p class="fit-note">
-            调整量按原始值（1/16 dB）四舍五入并限制在 ±480 内；倍率越小越保守。高频（8–10 kHz
-            以上）受麦克风指向和位置影响较大，建议结合听感与多次测量。应用后基准改变会同步影响各级调音。
+            调整量按原始值（1/16 dB）四舍五入并限制在 ±480 内；倍率越小越保守。拟合范围外的频段不参与拟合、
+            基准保持不变；高频（8–10 kHz 以上）受麦克风指向和位置影响较大，建议结合听感与多次测量。应用后基准改变会同步影响各级调音。
           </p>
           <button
             type="button"
@@ -1278,6 +1439,26 @@ onBeforeUnmount(() => {
   stroke-width: 1;
 }
 
+.range-shade {
+  fill: rgba(3, 6, 10, 0.55);
+  pointer-events: none;
+}
+
+.range-bound {
+  stroke: rgba(90, 209, 230, 0.35);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+  pointer-events: none;
+}
+
+.range-out-label {
+  fill: var(--text-faint);
+  font-family: var(--font-sans);
+  font-size: 9.5px;
+  letter-spacing: 0.06em;
+  pointer-events: none;
+}
+
 .grid-h {
   stroke: rgba(255, 255, 255, 0.06);
   stroke-width: 1;
@@ -1355,6 +1536,10 @@ onBeforeUnmount(() => {
   stroke-width: 1.2;
 }
 
+.dot-measured.outside {
+  opacity: 0.4;
+}
+
 /* Fit controls */
 .fit-controls {
   display: flex;
@@ -1413,6 +1598,74 @@ onBeforeUnmount(() => {
 
 .mode-btn.active span {
   color: var(--text-muted);
+}
+
+.range-field {
+  flex: 0 1 252px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px 9px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.018);
+}
+
+.range-label {
+  font-size: 10.5px;
+  font-weight: 550;
+  color: var(--text-secondary);
+}
+
+.range-inputs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 30px;
+}
+
+.range-input {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  height: 100%;
+  padding: 0 6px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+}
+
+.range-input:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.range-input input {
+  width: 100%;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+.range-sep,
+.range-unit {
+  flex: none;
+  font-style: normal;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-faint);
+}
+
+.range-hint {
+  font-style: normal;
+  font-size: 9.5px;
+  line-height: 1.5;
+  color: var(--text-faint);
 }
 
 .multiplier-field {
@@ -1510,6 +1763,10 @@ onBeforeUnmount(() => {
   color: var(--success);
 }
 
+.range-empty-note {
+  color: var(--delta);
+}
+
 .table-wrap {
   max-height: 340px;
   overflow: auto;
@@ -1556,6 +1813,23 @@ onBeforeUnmount(() => {
 
 .suggestion-table tbody tr:hover td {
   background: rgba(255, 255, 255, 0.022);
+}
+
+.suggestion-table tbody tr.out-of-range .col-freq,
+.suggestion-table tbody tr.out-of-range .col-val,
+.suggestion-table tbody tr.out-of-range .target-input {
+  opacity: 0.5;
+}
+
+.range-out-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text-faint);
+  font-size: 9.5px;
 }
 
 .col-freq {

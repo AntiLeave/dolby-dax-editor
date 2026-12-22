@@ -48,6 +48,9 @@ import {
 } from "../src/core/chart.ts";
 import {
   CALIBRATION_FREQUENCIES,
+  DEFAULT_FIT_RANGE,
+  FIT_RANGE_MAX,
+  FIT_RANGE_MIN,
   TARGET_CURVES,
   applyCalibrationPlan,
   applyTargetPlan,
@@ -56,15 +59,19 @@ import {
   buildSuggestions,
   buildTargetSuggestions,
   commonReferenceOffset,
+  countBandsInFitRange,
   extractBandLevels,
   formatSignedDb,
   formatSignedRaw,
   getCurrentBaseRaw,
   interpolateLogTable,
+  isFrequencyInFitRange,
   normalizeBands,
+  normalizeFitRange,
   normalizeToAnchor,
   type CalibrationBand,
   type CalibrationSuggestion,
+  type FitRange,
   type TargetSuggestion,
 } from "../src/core/measurement.ts";
 import { cloneDraft, stableDraftsSnapshot } from "../src/core/snapshot.ts";
@@ -440,11 +447,12 @@ test("measurement helpers extract 20-band levels and log spectrum from FFT bins"
 });
 
 test("calibration suggestions support left-to-right, right-to-left and average modes with a multiplier", () => {
+  const fullRange: FitRange = { lowHz: FIT_RANGE_MIN, highHz: FIT_RANGE_MAX };
   const zeros = new Array<number>(20).fill(0);
   const left = zeros.map((_, index) => (index === 1 ? -4 : index === 3 ? 2 : 0));
   const right = zeros.map((_, index) => (index === 1 ? 0 : index === 3 ? -2 : 0));
 
-  const leftToRight = buildSuggestions(left, right, "left-to-right", 0.5);
+  const leftToRight = buildSuggestions(left, right, "left-to-right", 0.5, fullRange);
   assert.equal(leftToRight.length, 20);
   assert.equal(leftToRight[1].leftDeltaRaw, 32); // +4 dB * 16 * 0.5
   assert.equal(leftToRight[1].rightDeltaRaw, 0);
@@ -452,18 +460,18 @@ test("calibration suggestions support left-to-right, right-to-left and average m
   assert.equal(leftToRight[0].leftDeltaRaw, 0);
   assert.equal(leftToRight[1].diffDb, -4);
 
-  const rightToLeft = buildSuggestions(left, right, "right-to-left", 0.5);
+  const rightToLeft = buildSuggestions(left, right, "right-to-left", 0.5, fullRange);
   assert.equal(rightToLeft[1].leftDeltaRaw, 0);
   assert.equal(rightToLeft[1].rightDeltaRaw, -32);
   assert.equal(rightToLeft[3].rightDeltaRaw, 32);
 
-  const average = buildSuggestions(left, right, "average", 0.5);
+  const average = buildSuggestions(left, right, "average", 0.5, fullRange);
   assert.equal(average[1].leftDeltaRaw, 16); // +2 dB * 16 * 0.5
   assert.equal(average[1].rightDeltaRaw, -16);
   assert.equal(average[3].leftDeltaRaw, -16);
   assert.equal(average[3].rightDeltaRaw, 16);
 
-  const full = buildSuggestions(left, right, "left-to-right", 1);
+  const full = buildSuggestions(left, right, "left-to-right", 1, fullRange);
   assert.equal(full[1].leftDeltaRaw, 64);
 
   assert.equal(formatSignedRaw(32), "+32");
@@ -489,6 +497,7 @@ test("calibration plan applies multiplier-scaled deltas to optimizer base values
     leftDb: 0,
     rightDb: 0,
     diffDb: 0,
+    inRange: true,
     leftCorrectionDb: 0,
     rightCorrectionDb: 0,
     leftDeltaRaw: frequency === 47 ? 16 : 0,
@@ -519,6 +528,7 @@ test("calibration plan applies multiplier-scaled deltas to optimizer base values
       leftDb: 0,
       rightDb: 0,
       diffDb: 0,
+      inRange: true,
       leftCorrectionDb: 0,
       rightCorrectionDb: 0,
       leftDeltaRaw: 100,
@@ -590,12 +600,13 @@ test("interpolateLogTable interpolates linearly in log frequency and clamps ends
 });
 
 test("target suggestions move the measured response toward the target with the multiplier", () => {
+  const fullRange: FitRange = { lowHz: FIT_RANGE_MIN, highHz: FIT_RANGE_MAX };
   const target = new Array<number>(20).fill(0);
   const measured = new Array<number>(20).fill(0).map((_, index) =>
     index === 0 ? -4 : index === 19 ? 6 : 0,
   );
   // 47 Hz measured -4 dB, target 0 -> +4 dB, ×0.5 -> +32 raw.
-  const half = buildTargetSuggestions(measured, target, 0.5);
+  const half = buildTargetSuggestions(measured, target, 0.5, fullRange);
   assert.equal(half[0].correctionDb, 4);
   assert.equal(half[0].deltaRaw, 32);
   // 19688 Hz measured +6 dB, target 0 -> -6 dB, ×0.5 -> -48 raw.
@@ -603,15 +614,60 @@ test("target suggestions move the measured response toward the target with the m
   assert.equal(half[19].deltaRaw, -48);
   assert.equal(half[7].deltaRaw, 0);
 
-  const full = buildTargetSuggestions(measured, target, 1);
+  const full = buildTargetSuggestions(measured, target, 1, fullRange);
   assert.equal(full[0].deltaRaw, 64);
   assert.equal(full[19].deltaRaw, -96);
 
   // Custom target: +2 dB target at 47 Hz against -4 dB measured -> +6 dB.
   const customTarget = target.map((_, index) => (index === 0 ? 2 : 0));
-  const custom = buildTargetSuggestions(measured, customTarget, 0.5);
+  const custom = buildTargetSuggestions(measured, customTarget, 0.5, fullRange);
   assert.equal(custom[0].correctionDb, 6);
   assert.equal(custom[0].deltaRaw, 48);
+});
+
+test("fit range defaults to 200–20000 Hz and excludes out-of-range bands", () => {
+  assert.deepEqual(DEFAULT_FIT_RANGE, { lowHz: 200, highHz: 20000 });
+  const swapped = normalizeFitRange(500, 100);
+  assert.equal(swapped.lowHz, 100);
+  assert.equal(swapped.highHz, 500);
+  const clamped = normalizeFitRange(5, 99999);
+  assert.equal(clamped.lowHz, FIT_RANGE_MIN);
+  assert.equal(clamped.highHz, FIT_RANGE_MAX);
+  const fallback = normalizeFitRange(Number.NaN, 8000);
+  assert.equal(fallback.lowHz, 200);
+  assert.equal(fallback.highHz, 8000);
+
+  assert.equal(isFrequencyInFitRange(200, DEFAULT_FIT_RANGE), true);
+  assert.equal(isFrequencyInFitRange(20000, DEFAULT_FIT_RANGE), true);
+  assert.equal(isFrequencyInFitRange(141, DEFAULT_FIT_RANGE), false);
+  assert.equal(countBandsInFitRange(CALIBRATION_FREQUENCIES, DEFAULT_FIT_RANGE), 18);
+  assert.equal(countBandsInFitRange(CALIBRATION_FREQUENCIES, { lowHz: 1000, highHz: 4000 }), 6);
+
+  const zeros = new Array<number>(20).fill(0);
+  // 47 Hz and 141 Hz are below the default 200 Hz lower bound; 328 Hz is in range.
+  const left = zeros.map((_, index) => (index <= 1 || index === 3 ? -4 : 0));
+  const defaultSuggestions = buildSuggestions(left, zeros, "left-to-right", 0.5);
+  assert.equal(defaultSuggestions[0].inRange, false);
+  assert.equal(defaultSuggestions[0].leftDeltaRaw, 0);
+  assert.equal(defaultSuggestions[1].inRange, false);
+  assert.equal(defaultSuggestions[1].leftDeltaRaw, 0);
+  assert.equal(defaultSuggestions[2].inRange, true);
+  assert.equal(defaultSuggestions[3].inRange, true);
+  assert.equal(defaultSuggestions[3].leftDeltaRaw, 32);
+
+  const measured = zeros.map((_, index) => (index === 0 ? -4 : index === 19 ? 6 : 0));
+  const targetDefault = buildTargetSuggestions(measured, zeros, 0.5);
+  assert.equal(targetDefault[0].inRange, false);
+  assert.equal(targetDefault[0].deltaRaw, 0);
+  assert.equal(targetDefault[19].inRange, true);
+  assert.equal(targetDefault[19].deltaRaw, -48);
+
+  const targetAll = buildTargetSuggestions(measured, zeros, 0.5, {
+    lowHz: FIT_RANGE_MIN,
+    highHz: FIT_RANGE_MAX,
+  });
+  assert.equal(targetAll[0].inRange, true);
+  assert.equal(targetAll[0].deltaRaw, 32);
 });
 
 test("applyTargetPlan adds the same delta to both channels and preserves L/R balance", () => {
@@ -630,6 +686,7 @@ test("applyTargetPlan adds the same delta to both channels and preserves L/R bal
     frequency,
     targetDb: 0,
     measuredDb: 0,
+    inRange: true,
     correctionDb: 0,
     deltaRaw: frequency === 47 ? 32 : frequency === 328 ? -16 : 0,
   }));
